@@ -98,14 +98,66 @@ final class Uploader: NSObject, URLSessionDataDelegate {
                 HealthCollector.commit(anchors: pendingAnchors)
                 Status.shared.note(success: Date())
                 WatchLog.log("sendSync ok code=\(r.statusCode)")
+                EndpointSelector.shared.noteSuccess()
                 return true
             }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             Status.shared.note(failure: code, message: nil)
             WatchLog.log("sendSync fail code=\(code)")
+            // 出门场景：LAN 超时/拒绝 → 探隧道并切过去，同一窗口内重发一次（2026-08-24）
+            let switched = await EndpointSelector.shared.noteFailure()
+            if switched != req.url {
+                WatchLog.log("sendSync retry on \(switched.host ?? "?")")
+                return await retrySendSync(samples: samples, pendingAnchors: pendingAnchors)
+            }
         } catch {
             Status.shared.note(failure: 0, message: error.localizedDescription)
             WatchLog.log("sendSync error: \(error.localizedDescription)")
+            let switched = await EndpointSelector.shared.noteFailure()
+            if switched != req.url {
+                WatchLog.log("sendSync retry on \(switched.host ?? "?")")
+                return await retrySendSync(samples: samples, pendingAnchors: pendingAnchors)
+            }
+        }
+        return false
+    }
+
+    /// 切端点后的同窗重发（2026-08-24）：只重试一轮，失败即收手等下一档
+    private func retrySendSync(samples: [Sample], pendingAnchors: [String: Data]) async -> Bool {
+        let iso = ISO8601DateFormatter()
+        let payload: [String: Any] = [
+            "source": Config.source,
+            "samples": samples.map { $0.asJSON(iso: iso) },
+            "log": WatchLog.dump(),
+            "battery": WKInterfaceDevice.current().batteryLevel,
+            "night_watch": WorkoutMeasurer.shared.nightWatchOn,
+            "apns_token": UserDefaults.standard.string(forKey: "apns.token") ?? "",
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else {
+            WatchLog.log("retrySendSync encode fail")
+            return false
+        }
+        var req = URLRequest(url: Config.endpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(Config.token, forHTTPHeaderField: "X-Health-Token")
+        req.timeoutInterval = 15
+        req.httpBody = data
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            if let r = resp as? HTTPURLResponse, (200..<300).contains(r.statusCode) {
+                HealthCollector.commit(anchors: pendingAnchors)
+                Status.shared.note(success: Date())
+                WatchLog.log("retrySendSync ok code=\(r.statusCode)")
+                EndpointSelector.shared.noteSuccess()
+                return true
+            }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            Status.shared.note(failure: code, message: nil)
+            WatchLog.log("retrySendSync fail code=\(code)")
+        } catch {
+            Status.shared.note(failure: 0, message: error.localizedDescription)
+            WatchLog.log("retrySendSync error: \(error.localizedDescription)")
         }
         return false
     }
@@ -121,9 +173,12 @@ final class Uploader: NSObject, URLSessionDataDelegate {
             }
             Status.shared.note(success: Date())
             WatchLog.log("upload ok code=\(code)")
+            EndpointSelector.shared.noteSuccess()
         } else {
             Status.shared.note(failure: code, message: error?.localizedDescription)
             WatchLog.log("upload fail code=\(code) err=\(error?.localizedDescription ?? "none")")
+            // 出门兜底（2026-08-24）：失败探隧道切换端点，下一轮走新端点
+            Task { _ = await EndpointSelector.shared.noteFailure() }
             // 失败提前重试(2026-08-19):原来只能等 15-35min 下一档,现在约 15min 后再来一次
             Scheduler.scheduleNext()
         }

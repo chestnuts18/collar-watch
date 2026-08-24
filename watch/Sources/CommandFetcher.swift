@@ -26,8 +26,15 @@ enum CommandFetcher {
         req.httpMethod = "GET"
         req.setValue(Config.token, forHTTPHeaderField: "X-Health-Token")
         req.timeoutInterval = 10
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
+        let data: Data, resp: URLResponse
+        do {
+            (data, resp) = try await URLSession.shared.data(for: req)
+        } catch {
+            // 网络层失败（出门 LAN 超时等）→ 探隧道切换端点（2026-08-24）
+            _ = await EndpointSelector.shared.noteFailure()
+            return nil
+        }
+        guard (resp as? HTTPURLResponse)?.statusCode == 200,
               let cmd = try? JSONDecoder().decode(Command.self, from: data),
               cmd.command != nil else { return nil }
         if let cid = cmd.command_id, cid == lastCompletedID { return nil }
