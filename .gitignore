@@ -19,3 +19,9 @@ bldlogs/
 build/
 *.ipa
 *.png
+
+# 图标资产例外（2026-08-25 补图标：工程需要 png/json 进库）
+!watch/Shell/Assets.xcassets/
+!watch/Sources/Assets.xcassets/
+!watch/Shell/Assets.xcassets/**
+!watch/Sources/Assets.xcassets/**
