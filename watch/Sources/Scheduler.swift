@@ -42,6 +42,9 @@ enum Scheduler {
     static var lastCycleStart = Date.distantPast
 
     static func runCycle(foreground: Bool = true, skipCommand: Bool = false) async {
+        // 守夜自愈(2026-09-02):每次唤醒(APNs/后台刷新/前台)都检查循环死活,
+        // nightLoop 冻死时强制收尾,防 workout session 泄漏(09-02 泄漏 6.5h 案)
+        await WorkoutMeasurer.shared.recoverNightWatchIfStale()
         // 防叠加:5 分钟内刚启动过 → 上一周期可能冻结未死(窗口耗尽被挂起),
         // 别叠新周期;旧周期恢复后自行收尾,或由 handle 的 24s 兜底收割。
         let since = Date().timeIntervalSince(lastCycleStart)

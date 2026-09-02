@@ -14,6 +14,8 @@ struct CollarWatchApp: App {
                 // 抬腕即催:想刷新数据,看一眼手表就行。
                 if phase == .active {
                     Scheduler.scheduleNext()
+                    // 守夜自愈(2026-09-02):挂起恢复后检查循环死活,冻死即强制收尾
+                    Task { await WorkoutMeasurer.shared.recoverNightWatchIfStale() }
                     Task { await Scheduler.runCycle() }
                 }
             }
@@ -75,6 +77,7 @@ struct StatusView: View {
     @StateObject private var status = Status.shared
     @StateObject private var measurer = WorkoutMeasurer.shared
     @State private var busy = false
+    @State private var nightWatchConfirm = false
 
     private var notifLabel: String {
         switch status.notifAuthorized {
@@ -137,12 +140,25 @@ struct StatusView: View {
 
                 // 守夜模式(2026-08-20):睡前手动开启,长 workout session 换持续后台
                 // 运行权,每 15 分钟主动上传。再点一次停止。
+                // 开启加确认弹窗(2026-09-02 误触案:无意识点到按钮,workout 挂 6.5h)
                 Button(measurer.nightWatchOn ? "守夜中 · 点按停止" : "开启守夜模式") {
                     if measurer.nightWatchOn {
                         measurer.stopNightWatch()
                     } else {
+                        nightWatchConfirm = true
+                    }
+                }
+                .confirmationDialog(
+                    "开启守夜模式？",
+                    isPresented: $nightWatchConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("开启，守到明早 9 点") {
                         measurer.startNightWatch()
                     }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("整夜保持 workout 运行权，耗电会明显加快")
                 }
                 if measurer.nightWatchOn, let end = measurer.nightWatchEndAt {
                     Text("守夜至 \(end.formatted(date: .omitted, time: .shortened))")

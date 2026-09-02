@@ -28,6 +28,11 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
     private var nightTearDown = false
     private let nightInterval: TimeInterval = 15 * 60
     private let batteryFloor: Float = 0.2
+    // 循环心跳(2026-09-02):nightLoop 每轮刷新。app 挂起后 Task 会冻死
+    // (09-02 充电挂起案:循环死、session 泄漏 6.5h,系统落库超长 workout
+    // → 运动爆表+手表常亮)。恢复后靠心跳判断循环死活,stale 即强制收尾。
+    private var lastNightLoopTick = Date.distantPast
+    private static let nightLoopStaleThreshold: TimeInterval = 180
 
     func start(commandID: String, duration: Int = 30) {
         guard !measuring, !nightWatchOn else { return }
@@ -92,12 +97,8 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
         await CommandFetcher.postResult(commandID: commandID, result: result)
         WKInterfaceDevice.current().play(.success)   // 轻震 = 结果已回传
         session?.end()
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            guard let b = builder else { cont.resume(); return }
-            b.endCollection(withEnd: Date()) { _, _ in
-                b.discardWorkout()   // 不保存训练记录,三环零污染
-                cont.resume()
-            }
+        if let b = builder {
+            await endCollectionDiscard(b)
         }
         // workout 期间写入 HealthKit 的心率样本交给增量上报
         // (background URLSession 系统保送,app 挂起也送得完)
@@ -119,6 +120,7 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
     func startNightWatch() {
         guard !measuring, !nightWatchOn else { return }
         nightTearDown = false
+        lastNightLoopTick = Date()   // 心跳起点:防止旧心跳残留导致刚开启就被误判冻死
         // 结束时间 = 下一个 9:00(跨零点:23 点开 → 明早 9 点;凌晨 2 点开 → 当天 9 点)
         var end = Calendar.current.date(
             bySettingHour: Self.nightWatchWakeHour, minute: 0, second: 0, of: Date())
@@ -165,11 +167,27 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
         guard nightWatchOn else { return }
         nightEnd = .distantPast   // 让循环尽快退出并收尾
         WatchLog.log("night watch stop requested")
+        // 循环可能已死(挂起后 Task 冻结):心跳 stale 时不等循环,直接强制收尾——
+        // 否则用户点了停止也不生效,UI 永远卡在"守夜中"
+        if Date().timeIntervalSince(lastNightLoopTick) > Self.nightLoopStaleThreshold {
+            WatchLog.log("night watch loop dead on stop — force end")
+            Task { await self.endNightWatch() }
+        }
+    }
+
+    // 守夜自愈(2026-09-02):前台恢复(scenePhase active)/后台唤醒(runCycle 入口)
+    // 时调用。心跳超过阈值没动 = nightLoop Task 已冻死 → 强制收尾,绝不泄漏 session。
+    func recoverNightWatchIfStale() async {
+        guard nightWatchOn,
+              Date().timeIntervalSince(lastNightLoopTick) > Self.nightLoopStaleThreshold else { return }
+        WatchLog.log("night watch loop dead (heartbeat \(Int(Date().timeIntervalSince(lastNightLoopTick)))s) — force end")
+        await endNightWatch()
     }
 
     private func nightLoop() async {
         var nextUpload = Date().addingTimeInterval(nightInterval)
         while nightWatchOn && Date() < nightEnd {
+            lastNightLoopTick = Date()   // 心跳:recoverNightWatchIfStale 靠它判断循环死活
             let battery = WKInterfaceDevice.current().batteryLevel
             if battery >= 0 && battery < batteryFloor {
                 WatchLog.log("night watch battery low \(Int(battery * 100))% — auto stop")
@@ -198,18 +216,33 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
             self.nightWatchEndAt = nil
         }
         session?.end()
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            guard let b = builder else { cont.resume(); return }
-            b.endCollection(withEnd: Date()) { _, _ in
-                b.discardWorkout()   // 不保存训练记录,三环零污染
-                cont.resume()
-            }
+        if let b = builder {
+            await endCollectionDiscard(b)
         }
         session = nil
         builder = nil
         // 收尾再传一轮,把最后一段数据带上
         await Scheduler.runCycle(foreground: false, skipCommand: true)
         WatchLog.log("night watch end")
+    }
+
+    // endCollection 收尾带超时兜底(2026-09-02):回调丢失(进程挂起/系统终结
+    // session)会让 continuation 永久挂起 → finish/endNightWatch 卡死 →
+    // session 泄漏。15s 兜底推进流程;回调晚到仍会补做 discardWorkout。
+    private func endCollectionDiscard(_ b: HKLiveWorkoutBuilder,
+                                      timeout: TimeInterval = 15) async {
+        let gate = EndCollectionGate()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            gate.arm(cont)
+            b.endCollection(withEnd: Date()) { _, _ in
+                b.discardWorkout()   // 不保存训练记录,三环零污染
+                gate.fire()
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                WatchLog.log("workout endCollection timeout — proceed without discard")
+                gate.fire()
+            }
+        }
     }
 
     // MARK: - HKLiveWorkoutBuilderDelegate
@@ -243,5 +276,29 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
             nightEnd = .distantPast
             Task { await self.endNightWatch() }
         }
+    }
+}
+
+// endCollection 回调门(2026-09-02):回调与超时兜底双路竞争先到先得。
+// @unchecked Sendable——内部 NSLock 自同步,供 asyncAfter 的 @Sendable 闭包捕获,
+// 避免在闭包里捕获非 Sendable 的锁/可变变量产生并发警告。
+private final class EndCollectionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func arm(_ cont: CheckedContinuation<Void, Never>) {
+        lock.lock(); defer { lock.unlock() }
+        guard !done else { return cont.resume() }   // 超时已先到:立即放行
+        continuation = cont
+    }
+
+    func fire() {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        done = true
+        lock.unlock()
+        cont?.resume()
     }
 }
