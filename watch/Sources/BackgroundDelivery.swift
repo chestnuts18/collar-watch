@@ -30,15 +30,32 @@ final class BackgroundDelivery {
                     }
                 }
                 Task {
-                    await Scheduler.runCycle(foreground: false)
+                    // 改回作者单源节奏（2026-09-03）：HK 投递不再无条件跑 runCycle——
+                    // 13 类 .immediate 投递一天 555 次唤醒，抢设 lastCycleStart 后
+                    // bg refresh 15m 主链和 APNs 全被 300s 防叠加挡掉（09-03 实锤：
+                    // 555 次投递唤醒只换来 20 次 runCycle、13 次 POST）。
+                    // 投递职责降级为「bg refresh 疑似停投时的续命」：45 分钟没有
+                    // bg wake 才由投递跑一轮（08-19 停投 5h 案的对冲）。
+                    if let lastBg = Status.shared.lastBackgroundWake,
+                       Date().timeIntervalSince(lastBg) < 45 * 60 {
+                        WatchLog.log("delivery wake quiet \(type.identifier)")
+                    } else {
+                        await Scheduler.runCycle(foreground: false)
+                    }
                     if guard_.run(completion) {
                         WatchLog.log("observer completion after cycle \(type.identifier)")
                     }
                 }
             }
             store.execute(q)
-            store.enableBackgroundDelivery(for: type, frequency: .immediate) { ok, error in
-                WatchLog.log("delivery enable \(type.identifier) ok=\(ok)" +
+            // 降频（2026-09-03）：13 类全 .immediate 是唤醒风暴源头（555 次/天），
+            // 心率保留 .immediate（异常告警最要紧），其余 .hourly——投递链只做续命
+            // 备用，15 分钟主节奏由 bg refresh 链给。
+            let freq: HKUpdateFrequency =
+                (type.identifier == HKQuantityTypeIdentifier.heartRate.rawValue)
+                ? .immediate : .hourly
+            store.enableBackgroundDelivery(for: type, frequency: freq) { ok, error in
+                WatchLog.log("delivery enable \(type.identifier) freq=\(freq.rawValue) ok=\(ok)" +
                              (error.map { " err=\($0.localizedDescription)" } ?? ""))
             }
         }
