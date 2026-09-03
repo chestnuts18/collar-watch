@@ -42,6 +42,14 @@ enum Scheduler {
     static var lastCycleStart = Date.distantPast
 
     static func runCycle(foreground: Bool = true, skipCommand: Bool = false) async {
+        // 链自愈(2026-09-03):bg refresh 链只有 handle 会续约,handle 又依赖
+        // 系统唤醒——预算被扣/重装后链死。任何唤醒(投递/APNs/前台)发现
+        // 45 分钟没 bg wake 就重排一次,把 15 分钟主链接回来。
+        if let lastBg = Status.shared.lastBackgroundWake,
+           Date().timeIntervalSince(lastBg) > 45 * 60 {
+            Scheduler.scheduleNext()
+            WatchLog.log("bg chain re-armed (last wake \(Int(Date().timeIntervalSince(lastBg)))s ago)")
+        }
         // 守夜自愈(2026-09-02):每次唤醒(APNs/后台刷新/前台)都检查循环死活,
         // nightLoop 冻死时强制收尾,防 workout session 泄漏(09-02 泄漏 6.5h 案)
         await WorkoutMeasurer.shared.recoverNightWatchIfStale()
@@ -55,7 +63,7 @@ enum Scheduler {
         lastCycleStart = Date()
         let t0 = Date()
         func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
-        WatchLog.log("runCycle begin fg=\(foreground)")
+        WatchLog.log("runCycle begin")
 
         if !skipCommand {
             await checkCommand(foreground: foreground)
@@ -80,17 +88,16 @@ enum Scheduler {
             sleep = []
         }
 
-        if foreground {
-            do {
-                try Uploader.shared.send(samples: samples + sleep, pendingAnchors: anchors)
-            } catch {
-                Status.shared.note(failure: -1, message: error.localizedDescription)
-                WatchLog.log("send error: \(error.localizedDescription)")
-            }
-        } else {
-            // 后台任务窗口内同步上传（2026-08-19）：background URLSession 息屏时
-            // 系统调度慢、120s 超时发不出去——窗口内直接 POST 同步等结果
-            _ = await Uploader.shared.sendSync(samples: samples + sleep, pendingAnchors: anchors)
+        // 上传回归作者原版（2026-09-03）：前后台统一 background URLSession
+        // 发完即走——窗口内只花写文件+resume 的时间，传输由系统后台完成，
+        // didComplete 收尾 commit。08-19 的 sendSync 同步等待（最坏 34s）
+        // 把单轮撑爆 24s 窗口、任务超窗被系统罚停预算——「手点才报」的元凶。
+        // 端点切换不丢：fetch/didComplete 的失败路径仍会探另一端。
+        do {
+            try Uploader.shared.send(samples: samples + sleep, pendingAnchors: anchors)
+        } catch {
+            Status.shared.note(failure: -1, message: error.localizedDescription)
+            WatchLog.log("send error: \(error.localizedDescription)")
         }
         WatchLog.log("runCycle end \(ms())ms")
     }

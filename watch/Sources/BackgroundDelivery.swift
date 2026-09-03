@@ -20,7 +20,7 @@ final class BackgroundDelivery {
                     return
                 }
                 WatchLog.log("bg delivery wake \(type.identifier)")
-                // completion 不能押在 runCycle 链尾(内含 sendSync 同步 POST,最坏 37s):
+                // completion 不能押在 runCycle 链尾(采集查询可能被系统挂起):
                 // Apple 文档明确 completion 不回 → 系统停止/暂停后台投递。
                 // 20s 独立强制兜底 + 线程安全单次调用(2026-08-20 加,对齐 TaskCompleter)。
                 let guard_ = CompletionGuard()

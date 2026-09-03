@@ -24,7 +24,7 @@ final class EndpointSelector {
     private(set) var current: URL = Config.lanEndpoint
     private let lock = NSLock()
     private var lastLanProbeAt: Date = .distantPast
-    private let lanProbeInterval: TimeInterval = 600
+    private let lanProbeInterval: TimeInterval = 180   // 回家 3 分钟切回（2026-09-03，原 600 太钝）
 
     /// 失败时调用：探另一端，可达则切换，返回切换后的端点
     func noteFailure() async -> URL {
