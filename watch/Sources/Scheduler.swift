@@ -130,6 +130,13 @@ final class ExtensionDelegate: NSObject, WKApplicationDelegate, UNUserNotificati
         }
         // 本地通知授权(后台撞见指令时提醒佩戴者,点通知直接进 app)
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        // 电池监控(2026-09-15 修):默认关闭时 batteryLevel 恒返回 -1.0 ——
+        // 服务端 0<=battery<=1 过滤把 -1 当脏数据静默丢弃,导致电量告警
+        // 与守夜低电保护自上线(08-20)起从未生效(26 天零触发)。
+        // 必须显式开启;放冷启动入口,覆盖进程内全部读取点
+        // (Uploader×3 + WorkoutMeasurer 守夜循环)。
+        WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
+        WatchLog.log("battery monitoring on")
     }
 
     // 前台也显示横幅(2026-08-21):没有这个回调,app 在前台时推送横幅被吞
