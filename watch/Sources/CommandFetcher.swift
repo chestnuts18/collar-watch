@@ -22,19 +22,19 @@ enum CommandFetcher {
     }
 
     static func fetch() async -> Command? {
-        var req = URLRequest(url: Config.endpoint.appendingPathComponent("command"))
-        req.httpMethod = "GET"
-        req.setValue(Config.token, forHTTPHeaderField: "X-Health-Token")
-        req.timeoutInterval = 10
-        let data: Data, resp: URLResponse
+        let original = Config.endpoint
+        var result: (Data, URLResponse)?
         do {
-            (data, resp) = try await URLSession.shared.data(for: req)
+            result = try await sendGetCommand(base: original, timeout: 10)
         } catch {
-            // 网络层失败（出门 LAN 超时等）→ 探隧道切换端点（2026-08-24）
-            _ = await EndpointSelector.shared.noteFailure()
-            return nil
+            // 网络层失败（出门 LAN 超时等）→ 探隧道切换端点并立即用新端点重试一次
+            let switched = await EndpointSelector.shared.noteFailure()
+            if switched != original {
+                result = try? await sendGetCommand(base: switched, timeout: 6)
+            }
         }
-        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+        guard let (data, resp) = result,
+              (resp as? HTTPURLResponse)?.statusCode == 200,
               let cmd = try? JSONDecoder().decode(Command.self, from: data),
               cmd.command != nil else { return nil }
         if let cid = cmd.command_id, cid == lastCompletedID { return nil }
@@ -42,14 +42,39 @@ enum CommandFetcher {
     }
 
     static func postResult(commandID: String, result: [String: Any]) async {
-        var req = URLRequest(url: Config.endpoint.appendingPathComponent("command/result"))
+        let body: [String: Any] = ["command_id": commandID, "result": result]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return }
+        let original = Config.endpoint
+        if await sendPostResult(base: original, bodyData: bodyData, timeout: 15) {
+            return
+        }
+        let switched = await EndpointSelector.shared.noteFailure()
+        if switched != original {
+            _ = await sendPostResult(base: switched, bodyData: bodyData, timeout: 10)
+        }
+    }
+
+    private static func sendGetCommand(base: URL, timeout: TimeInterval) async throws -> (Data, URLResponse) {
+        var req = URLRequest(url: base.appendingPathComponent("command"))
+        req.httpMethod = "GET"
+        req.setValue(Config.token, forHTTPHeaderField: "X-Health-Token")
+        req.timeoutInterval = timeout
+        return try await URLSession.shared.data(for: req)
+    }
+
+    private static func sendPostResult(base: URL, bodyData: Data, timeout: TimeInterval) async -> Bool {
+        var req = URLRequest(url: base.appendingPathComponent("command/result"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(Config.token, forHTTPHeaderField: "X-Health-Token")
-        req.timeoutInterval = 15
-        let body: [String: Any] = ["command_id": commandID, "result": result]
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        _ = try? await URLSession.shared.data(for: req)
+        req.timeoutInterval = timeout
+        req.httpBody = bodyData
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            return (resp as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+        } catch {
+            return false
+        }
     }
 
     // 后台醒来撞见指令:发本地通知。点开通知=直接进 app,

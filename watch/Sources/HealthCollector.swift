@@ -108,27 +108,23 @@ final class HealthCollector {
         let name = shortName(for: type)
         let t0 = Date()
         return try await withCheckedThrowingContinuation { cont in
-            var resumed = false
-            let finish: (Result<([HKSample], HKQueryAnchor?), Error>) -> Void = { r in
-                if !resumed {
-                    resumed = true
-                    cont.resume(with: r)
+            let state = AnchoredQueryState(cont)
+            let timeoutItem = DispatchWorkItem {
+                if state.finish(.failure(CancellationError())) {
+                    WatchLog.log("hk query \(name) timeout, forced finish")
                 }
             }
             let q = HKAnchoredObjectQuery(type: type, predicate: nil,
                                           anchor: savedAnchor(for: name),
                                           limit: HKObjectQueryNoLimit) { _, rows, _, newAnchor, _ in
-                WatchLog.log("hk query \(name) done \(Int(Date().timeIntervalSince(t0) * 1000))ms")
-                finish(.success((rows ?? [], newAnchor)))
+                timeoutItem.cancel()
+                if state.finish(.success((rows ?? [], newAnchor))) {
+                    WatchLog.log("hk query \(name) done \(Int(Date().timeIntervalSince(t0) * 1000))ms")
+                }
             }
             store.execute(q)
-            // 兜底(2026-08-20):后台被系统挂起时查询可能不回,7s 强制收尾,
-            // 防止 continuation 永久泄漏 + runCycle 卡死。resumed 标志防双重 resume。
-            // 旧 30s 超出后台任务窗口,任务未完成会被系统停投唤醒(08-19 停投 5h 案)。
-            DispatchQueue.global().asyncAfter(deadline: .now() + 7) {
-                WatchLog.log("hk query \(name) timeout, forced finish")
-                finish(.failure(CancellationError()))
-            }
+            // 兜底(2026-08-20; 2026-12-21 加锁+可取消):7s 强制收尾，正常完成即取消不再误打超时日志
+            DispatchQueue.global().asyncAfter(deadline: .now() + 7, execute: timeoutItem)
         }
     }
 
@@ -136,5 +132,24 @@ final class HealthCollector {
         for (id, name, _, _) in quantityTypes
         where HKObjectType.quantityType(forIdentifier: id) == type { return name }
         return type.identifier
+    }
+}
+
+private final class AnchoredQueryState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+    private let cont: CheckedContinuation<([HKSample], HKQueryAnchor?), Error>
+
+    init(_ cont: CheckedContinuation<([HKSample], HKQueryAnchor?), Error>) {
+        self.cont = cont
+    }
+
+    func finish(_ result: Result<([HKSample], HKQueryAnchor?), Error>) -> Bool {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return false }
+        resumed = true
+        lock.unlock()
+        cont.resume(with: result)
+        return true
     }
 }

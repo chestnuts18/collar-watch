@@ -1,7 +1,7 @@
 import Foundation
 import HealthKit
 
-// 睡眠线:锚点增量查询(上次已 settle 的觉 − 1h 重叠)→ 聚合 session → 上报,
+// 睡眠线:锚点增量查询(上次已 settle 的觉 − 6h 重叠)→ 聚合 session → 上报,
 // 靠服务端 (type, at) 幂等去重。不走 anchor 前进到最新段:分段分批到达时
 // anchor 会把半截觉永久锁死,且睡着时锚点推进会让醒来后只看到半截觉。
 // 回笼觉 = 间隔>60min 的新 session = 新的一条,天然覆盖。
@@ -19,31 +19,29 @@ enum SleepAggregator {
         let ud = UserDefaults.standard
         let lastEnd = ud.object(forKey: lastEndKey) as? Date
         let lastAgg = ud.object(forKey: lastAggKey) as? Date
-        // 锚点增量(2026-08-19):只查"上次最后分段 − 1h 重叠"之后的新段,
-        // 48h 全量重查是后台窗口杀手。重叠 1h 防分段晚到漏段。
+        // 锚点增量(2026-08-19; 2026-12-21 放宽至 6h):只查"上次最后分段 − 6h 重叠"
+        // 之后的新段，防断链或晚 finalize 丢整夜睡眠；服务端 (type, at) 幂等去重。
         let floor = now.addingTimeInterval(-window)
-        let start = max(lastEnd?.addingTimeInterval(-3600) ?? floor, floor)
+        let start = max(lastEnd?.addingTimeInterval(-6 * 3600) ?? floor, floor)
         let pred = HKQuery.predicateForSamples(withStart: start, end: nil)
         let rows: [HKCategorySample] = await withCheckedContinuation { cont in
-            var resumed = false
-            let finish: ([HKCategorySample]) -> Void = { r in
-                if !resumed {
-                    resumed = true
-                    cont.resume(returning: r)
+            let state = SleepQueryState(cont)
+            let timeoutItem = DispatchWorkItem {
+                if state.finish([]) {
+                    WatchLog.log("sleep query timeout, forced finish")
                 }
             }
             let q = HKSampleQuery(sampleType: type, predicate: pred, limit: HKObjectQueryNoLimit,
                                   sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierStartDate,
                                                                      ascending: true)]) { _, rows, _ in
-                WatchLog.log("sleep query done rows=\(rows?.count ?? 0) window=\(Int(Date().timeIntervalSince(start))/60)min \(Int(Date().timeIntervalSince(t0) * 1000))ms")
-                finish((rows as? [HKCategorySample]) ?? [])
+                timeoutItem.cancel()
+                if state.finish((rows as? [HKCategorySample]) ?? []) {
+                    WatchLog.log("sleep query done rows=\(rows?.count ?? 0) window=\(Int(Date().timeIntervalSince(start))/60)min \(Int(Date().timeIntervalSince(t0) * 1000))ms")
+                }
             }
             store.execute(q)
-            // 兜底(2026-08-19):与 queryAnchored 同款,挂起 25s 强制收尾
-            DispatchQueue.global().asyncAfter(deadline: .now() + 25) {
-                WatchLog.log("sleep query timeout, forced finish")
-                finish([])
-            }
+            // 兜底(2026-12-21):加锁+可取消，9s 对齐外层 10s withTimeout
+            DispatchQueue.global().asyncAfter(deadline: .now() + 9, execute: timeoutItem)
         }
         if rows.isEmpty, let lastAgg, now.timeIntervalSince(lastAgg) < 15 * 60 {
             WatchLog.log("sleep skip (no new, agg \(Int(now.timeIntervalSince(lastAgg)))s ago)")
@@ -123,5 +121,24 @@ enum SleepAggregator {
                 ]))
         }
         return (out, settledEnd)
+    }
+}
+
+private final class SleepQueryState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+    private let cont: CheckedContinuation<[HKCategorySample], Never>
+
+    init(_ cont: CheckedContinuation<[HKCategorySample], Never>) {
+        self.cont = cont
+    }
+
+    func finish(_ rows: [HKCategorySample]) -> Bool {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return false }
+        resumed = true
+        lock.unlock()
+        cont.resume(returning: rows)
+        return true
     }
 }

@@ -15,16 +15,27 @@ enum Config {
     }
 }
 
-/// 端点回退状态机（2026-08-24）：
-/// - 请求失败 → 立即探另一端（GET /command 轻量探测，4s 超时），可达即切换；
-/// - 隧道上成功 → 每 10 分钟回探一次 LAN，通了切回（省得手表一直挂外网）。
-final class EndpointSelector {
+/// 端点回退状态机（2026-08-24；2026-12-21 持久化当前端点）：
+/// - 请求失败 → 立即探另一端（GET /command 轻量探测，4s 超时），可达即切换并持久化；
+/// - 隧道上成功 → 每 3 分钟回探一次 LAN，通了切回（省得手表一直挂外网）。
+final class EndpointSelector: @unchecked Sendable {
     static let shared = EndpointSelector()
 
-    private(set) var current: URL = Config.lanEndpoint
+    private static let modeKey = "net.endpointMode"
     private let lock = NSLock()
+    private var _current: URL
     private var lastLanProbeAt: Date = .distantPast
     private let lanProbeInterval: TimeInterval = 180   // 回家 3 分钟切回（2026-09-03，原 600 太钝）
+
+    private init() {
+        let mode = UserDefaults.standard.string(forKey: Self.modeKey)
+        _current = (mode == "tunnel") ? Config.tunnelEndpoint : Config.lanEndpoint
+    }
+
+    var current: URL {
+        lock.lock(); defer { lock.unlock() }
+        return _current
+    }
 
     /// 失败时调用：探另一端，可达则切换，返回切换后的端点
     func noteFailure() async -> URL {
@@ -37,10 +48,7 @@ final class EndpointSelector {
 
     /// 成功时调用：隧道上定期回探 LAN（回家自动切回）
     func noteSuccess() {
-        guard current == Config.tunnelEndpoint else { return }
-        let now = Date()
-        guard now.timeIntervalSince(lastLanProbeAt) >= lanProbeInterval else { return }
-        lastLanProbeAt = now
+        guard shouldProbeLan() else { return }
         Task {
             if await Self.reachable(Config.lanEndpoint) {
                 set(Config.lanEndpoint)
@@ -48,14 +56,28 @@ final class EndpointSelector {
         }
     }
 
+    private func shouldProbeLan() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard _current == Config.tunnelEndpoint else { return false }
+        let now = Date()
+        guard now.timeIntervalSince(lastLanProbeAt) >= lanProbeInterval else { return false }
+        lastLanProbeAt = now
+        return true
+    }
+
     private func otherEndpoint() -> URL {
         current == Config.lanEndpoint ? Config.tunnelEndpoint : Config.lanEndpoint
     }
 
     private func set(_ url: URL) {
-        lock.lock(); defer { lock.unlock() }
-        guard current != url else { return }
-        current = url
+        lock.lock()
+        guard _current != url else {
+            lock.unlock()
+            return
+        }
+        _current = url
+        UserDefaults.standard.set(url == Config.tunnelEndpoint ? "tunnel" : "lan", forKey: Self.modeKey)
+        lock.unlock()
         WatchLog.log("endpoint switch to \(url.host ?? "?")")
     }
 

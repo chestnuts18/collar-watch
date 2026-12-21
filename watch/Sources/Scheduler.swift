@@ -37,30 +37,28 @@ enum Scheduler {
     //
     // 超时兜底(2026-08-20 收缩):后台任务窗口只有几秒,HK 查询可能被系统挂起不回,
     // 串行链任何一环卡死都会让 POST 发不出去(18:37-20:00「有 GET 无 POST」案)。
-    // collect 12s / sleep 10s 竞速,超时放弃该环但不挡上传与收尾——
-    // 旧 30s/20s/90s 超出窗口,任务未完成被系统停投(08-19 停投 5h 案)。
-    static var lastCycleStart = Date.distantPast
+    // collect 12s / sleep 10s 竞速,超时放弃该环但不挡上传与收尾。
+    private static let cycleState = CycleState()
+    static var lastActivityAt: Date { cycleState.lastCompletedAt }
 
-    static func runCycle(foreground: Bool = true, skipCommand: Bool = false) async {
-        // 链自愈(2026-09-03):bg refresh 链只有 handle 会续约,handle 又依赖
-        // 系统唤醒——预算被扣/重装后链死。任何唤醒(投递/APNs/前台)发现
-        // 45 分钟没 bg wake 就重排一次,把 15 分钟主链接回来。
-        if let lastBg = Status.shared.lastBackgroundWake,
-           Date().timeIntervalSince(lastBg) > 45 * 60 {
+    static func runCycle(foreground: Bool = true, skipCommand: Bool = false, force: Bool = false) async {
+        // 链自愈(2026-09-03; 2026-12-21 加锁防连打):任何唤醒发现 45 分钟没 bg wake
+        // 且距上次 re-arm > 15 分钟才重排一次,把 15 分钟主链接回来。
+        if let gapSec = cycleState.shouldRearmBgChain(lastBgWake: Status.shared.lastBackgroundWake) {
             Scheduler.scheduleNext()
-            WatchLog.log("bg chain re-armed (last wake \(Int(Date().timeIntervalSince(lastBg)))s ago)")
+            WatchLog.log("bg chain re-armed (last wake \(gapSec)s ago)")
         }
-        // 守夜自愈(2026-09-02):每次唤醒(APNs/后台刷新/前台)都检查循环死活,
-        // nightLoop 冻死时强制收尾,防 workout session 泄漏(09-02 泄漏 6.5h 案)
-        await WorkoutMeasurer.shared.recoverNightWatchIfStale()
-        // 防叠加:5 分钟内刚启动过 → 上一周期可能冻结未死(窗口耗尽被挂起),
-        // 别叠新周期;旧周期恢复后自行收尾,或由 handle 的 24s 兜底收割。
-        let since = Date().timeIntervalSince(lastCycleStart)
-        if since < 300 {
-            WatchLog.log("runCycle skip (prev in flight \(Int(since))s)")
+        // 防重入 + 3 分钟冷却(2026-12-21 修):
+        // - 正在运行且 <45s 跳过(避免并发抢跑),超过 45s 视为被系统异常中断自动解锁;
+        // - 非 force 模式距上次真正完成上传 <180s 跳过;前台抬腕/手动上报/测完传 force=true 绕过冷却;
+        // - collect 超时或上传抛错不刷新冷却时间戳,不锁定下一轮。
+        if let skipReason = cycleState.tryEnter(force: force) {
+            WatchLog.log("runCycle skip (\(skipReason))")
             return
         }
-        lastCycleStart = Date()
+        var sendSucceeded = false
+        defer { cycleState.finish(succeeded: sendSucceeded) }
+
         let t0 = Date()
         func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
         WatchLog.log("runCycle begin")
@@ -90,11 +88,10 @@ enum Scheduler {
 
         // 上传回归作者原版（2026-09-03）：前后台统一 background URLSession
         // 发完即走——窗口内只花写文件+resume 的时间，传输由系统后台完成，
-        // didComplete 收尾 commit。08-19 的 sendSync 同步等待（最坏 34s）
-        // 把单轮撑爆 24s 窗口、任务超窗被系统罚停预算——「手点才报」的元凶。
-        // 端点切换不丢：fetch/didComplete 的失败路径仍会探另一端。
+        // didComplete 收尾 commit。
         do {
             try Uploader.shared.send(samples: samples + sleep, pendingAnchors: anchors)
+            sendSucceeded = true
         } catch {
             Status.shared.note(failure: -1, message: error.localizedDescription)
             WatchLog.log("send error: \(error.localizedDescription)")
@@ -103,15 +100,84 @@ enum Scheduler {
     }
 }
 
+private final class CycleState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inFlight = false
+    private var inFlightSince = Date.distantPast
+    private var lastCompletedCycleAt = Date.distantPast
+    private var lastRearmAt = Date.distantPast
+
+    var lastCompletedAt: Date {
+        lock.lock(); defer { lock.unlock() }
+        return lastCompletedCycleAt
+    }
+
+    func shouldRearmBgChain(lastBgWake: Date?, now: Date = Date()) -> Int? {
+        guard let lastBgWake else { return nil }
+        let gap = now.timeIntervalSince(lastBgWake)
+        guard gap > 45 * 60 else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        guard now.timeIntervalSince(lastRearmAt) > 15 * 60 else { return nil }
+        lastRearmAt = now
+        return Int(gap)
+    }
+
+    func tryEnter(force: Bool, now: Date = Date()) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        if inFlight && now.timeIntervalSince(inFlightSince) < 45 {
+            return "inFlight \(Int(now.timeIntervalSince(inFlightSince)))s"
+        }
+        if !force && now.timeIntervalSince(lastCompletedCycleAt) < 180 {
+            return "cooldown \(Int(now.timeIntervalSince(lastCompletedCycleAt)))s"
+        }
+        inFlight = true
+        inFlightSince = now
+        return nil
+    }
+
+    func finish(succeeded: Bool, now: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        inFlight = false
+        if succeeded {
+            lastCompletedCycleAt = now
+        }
+    }
+}
+
 // 后台任务完成器:setTaskCompletedWithSnapshot 只能喊一次(2026-08-20)。
-final class TaskCompleter {
+final class TaskCompleter: @unchecked Sendable {
     private var done = false
     private let lock = NSLock()
-    func complete(_ task: WKRefreshBackgroundTask) {
-        lock.lock(); defer { lock.unlock() }
-        guard !done else { return }
+    @discardableResult
+    func complete(_ task: WKRefreshBackgroundTask) -> Bool {
+        lock.lock()
+        guard !done else { lock.unlock(); return false }
         done = true
+        lock.unlock()
         task.setTaskCompletedWithSnapshot(false)
+        return true
+    }
+}
+
+private final class FetchCompletionGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private let handler: (WKBackgroundFetchResult) -> Void
+
+    init(_ handler: @escaping (WKBackgroundFetchResult) -> Void) {
+        self.handler = handler
+    }
+
+    @discardableResult
+    func complete(_ result: WKBackgroundFetchResult) -> Bool {
+        lock.lock()
+        guard !done else { lock.unlock(); return false }
+        done = true
+        lock.unlock()
+        DispatchQueue.main.async {
+            self.handler(result)
+        }
+        return true
     }
 }
 
@@ -132,9 +198,7 @@ final class ExtensionDelegate: NSObject, WKApplicationDelegate, UNUserNotificati
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
         // 电池监控(2026-09-15 修):默认关闭时 batteryLevel 恒返回 -1.0 ——
         // 服务端 0<=battery<=1 过滤把 -1 当脏数据静默丢弃,导致电量告警
-        // 与守夜低电保护自上线(08-20)起从未生效(26 天零触发)。
-        // 必须显式开启;放冷启动入口,覆盖进程内全部读取点
-        // (Uploader×3 + WorkoutMeasurer 守夜循环)。
+        // 自上线(08-20)起从未生效(26 天零触发)。必须显式开启。
         WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
         WatchLog.log("battery monitoring on")
     }
@@ -156,17 +220,30 @@ final class ExtensionDelegate: NSObject, WKApplicationDelegate, UNUserNotificati
         WatchLog.log("apns token fail \(error.localizedDescription)")
     }
 
-    // 静默推送唤醒(2026-08-21):系统给 30s 窗口跑 fetch,完成回调绝不能押在
-    // 周期链尾(同 TaskCompleter 思路)——立刻完成,Task 自行跑一轮上传。
-    // 划掉 app 时系统不唤醒(作者实测同款限制),此路不通时守夜模式兜底。
+    // 静默推送唤醒(2026-08-21；2026-12-21 根本修复):
+    // 绝不能刚进来就喊 completionHandler —— 否则 watchOS 不到 1 秒就把进程冻结，
+    // 导致 runCycle 被冻在半路长达 15 分钟。等采集并提交 background URLSession
+    // 后再回调 .newData，同时挂 22s 安全兜底（.noData）防止超 30s 窗口被罚。
     func didReceiveRemoteNotification(
         _ userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (WKBackgroundFetchResult) -> Void
     ) {
         WatchLog.log("apns wake received")
-        completionHandler(.newData)
+        let guard_ = FetchCompletionGuard(completionHandler)
+        let fallback = DispatchWorkItem {
+            if guard_.complete(.noData) {
+                WatchLog.log("apns wake forced completed")
+            }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 22, execute: fallback)
         Task {
-            await Scheduler.runCycle(foreground: false, skipCommand: true)
+            await withTimeout(20) {
+                await Scheduler.runCycle(foreground: false, skipCommand: true)
+            }
+            fallback.cancel()
+            if guard_.complete(.newData) {
+                WatchLog.log("apns wake completed")
+            }
         }
     }
 
@@ -177,17 +254,21 @@ final class ExtensionDelegate: NSObject, WKApplicationDelegate, UNUserNotificati
                 Scheduler.scheduleNext()
                 Status.shared.noteBackgroundWake(Date())   // 真机验收定时链的观测点
                 WatchLog.log("bg wake refresh")
-                // 独立兜底(2026-08-20):24s 必喊完成,不押在 runCycle 链尾——
-                // 任务未完成系统会停投后续唤醒(08-19 停投 5h 案),进程活着就必须完成。
+                // 独立兜底(2026-08-20; 2026-12-21 改为可取消):24s 必喊完成,
+                // 正常完成时先取消 fallback 避免误打超时日志。
                 let completer = TaskCompleter()
-                DispatchQueue.global().asyncAfter(deadline: .now() + 24) {
-                    WatchLog.log("bg task forced completed")
-                    completer.complete(refresh)
+                let fallback = DispatchWorkItem {
+                    if completer.complete(refresh) {
+                        WatchLog.log("bg task forced completed")
+                    }
                 }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 24, execute: fallback)
                 Task {
                     await withTimeout(24) { await Scheduler.runCycle(foreground: false) }
-                    WatchLog.log("bg task completed")
-                    completer.complete(refresh)
+                    fallback.cancel()
+                    if completer.complete(refresh) {
+                        WatchLog.log("bg task completed")
+                    }
                 }
             case let urlTask as WKURLSessionRefreshBackgroundTask:
                 Uploader.shared.pendingSessionTask = {

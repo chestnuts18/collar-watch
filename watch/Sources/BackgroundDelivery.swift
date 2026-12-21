@@ -4,14 +4,26 @@ import HealthKit
 // HK 后台投递(2026-08-20,待办 4):新样本落库即唤醒 app,不依赖 BGAppRefresh 预算。
 // BGAppRefresh 被停投时(强制退出/任务未完成罚停),这条链还能续命。
 // 唤醒频率仍受系统节制,runCycle 自带 5 分钟防叠加,不会风暴。
-final class BackgroundDelivery {
+final class BackgroundDelivery: @unchecked Sendable {
     static let shared = BackgroundDelivery()
     private let store = HealthCollector.shared.store
+    private let lock = NSLock()
     private var started = false
+    private var lastDeliveryRunAt = Date.distantPast
+
+    private func tryClaimRescue(now: Date = Date()) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard now.timeIntervalSince(lastDeliveryRunAt) >= 60 else { return false }
+        lastDeliveryRunAt = now
+        return true
+    }
 
     func start() {
-        guard !started else { return }
+        lock.lock()
+        guard !started else { lock.unlock(); return }
         started = true
+        lock.unlock()
+
         for type in HealthCollector.shared.deliverySampleTypes {
             let q = HKObserverQuery(sampleType: type, predicate: nil) { _, completion, error in
                 if let error {
@@ -19,29 +31,30 @@ final class BackgroundDelivery {
                     completion()
                     return
                 }
-                WatchLog.log("bg delivery wake \(type.identifier)")
-                // completion 不能押在 runCycle 链尾(采集查询可能被系统挂起):
-                // Apple 文档明确 completion 不回 → 系统停止/暂停后台投递。
-                // 20s 独立强制兜底 + 线程安全单次调用(2026-08-20 加,对齐 TaskCompleter)。
+                // 2026-12-21：距离上次真正成功/完成周期 <20 分钟时直接静默释放 completion，
+                // 不记日志、不写 UserDefaults，彻底消灭 1 天 600+ 条观察者风暴。
+                let lastOk = max(Status.shared.lastSuccess ?? .distantPast, Scheduler.lastActivityAt)
+                if Date().timeIntervalSince(lastOk) < 20 * 60 {
+                    completion()
+                    return
+                }
+                // 同秒 12 个 observer 并发触发时，仅允许 1 个抢占执行救援采集
+                guard self.tryClaimRescue() else {
+                    completion()
+                    return
+                }
+                WatchLog.log("delivery rescue wake \(type.identifier)")
+                // completion 不能押在 runCycle 链尾：20s 可取消兜底保证绝不扣停投递预算
                 let guard_ = CompletionGuard()
-                DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
+                let fallback = DispatchWorkItem {
                     if guard_.run(completion) {
                         WatchLog.log("observer completion forced \(type.identifier)")
                     }
                 }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: fallback)
                 Task {
-                    // 改回作者单源节奏（2026-09-03）：HK 投递不再无条件跑 runCycle——
-                    // 13 类 .immediate 投递一天 555 次唤醒，抢设 lastCycleStart 后
-                    // bg refresh 15m 主链和 APNs 全被 300s 防叠加挡掉（09-03 实锤：
-                    // 555 次投递唤醒只换来 20 次 runCycle、13 次 POST）。
-                    // 投递职责降级为「bg refresh 疑似停投时的续命」：45 分钟没有
-                    // bg wake 才由投递跑一轮（08-19 停投 5h 案的对冲）。
-                    if let lastBg = Status.shared.lastBackgroundWake,
-                       Date().timeIntervalSince(lastBg) < 45 * 60 {
-                        WatchLog.log("delivery wake quiet \(type.identifier)")
-                    } else {
-                        await Scheduler.runCycle(foreground: false)
-                    }
+                    await Scheduler.runCycle(foreground: false, skipCommand: true)
+                    fallback.cancel()
                     if guard_.run(completion) {
                         WatchLog.log("observer completion after cycle \(type.identifier)")
                     }
