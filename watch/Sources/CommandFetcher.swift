@@ -9,6 +9,7 @@ enum CommandFetcher {
         let command_id: String?
         let requested_at: String?
         let duration_seconds: Int?   // 测量时长由服务端下发,调时长不用重装 app
+        let workout_active: Bool?    // 服务端当前是否记录着运动中状态（快捷指令/直播）
     }
 
     // 本地记账:执行过的指令永不重测(回执若迟到,服务端仍显示"已见",
@@ -35,8 +36,11 @@ enum CommandFetcher {
         }
         guard let (data, resp) = result,
               (resp as? HTTPURLResponse)?.statusCode == 200,
-              let cmd = try? JSONDecoder().decode(Command.self, from: data),
-              cmd.command != nil else { return nil }
+              let cmd = try? JSONDecoder().decode(Command.self, from: data) else { return nil }
+        if let active = cmd.workout_active {
+            Scheduler.setServerWorkoutActive(active)
+        }
+        guard cmd.command != nil else { return nil }
         if let cid = cmd.command_id, cid == lastCompletedID { return nil }
         return cmd
     }

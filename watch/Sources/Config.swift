@@ -2,22 +2,23 @@ import Foundation
 
 enum Config {
     static let lanEndpoint = URL(string: "http://192.168.3.218:8080/api/health/watch")!
-    // 出门通道（2026-08-24）：Cloudflare Tunnel，X-Health-Token 走既有通道，过 access_gate
-    static let tunnelEndpoint = URL(string: "https://api-5d158ee9.kuriyu.love/api/health/watch")!
+    // 出门主力通道（2026-12-24 接入阿里云国内高速中转，延迟 ~120ms，CF 降为第三兜底）
+    static let cnEndpoint = URL(string: "https://api-b3eac1ab.kuriyu.love/api/health/watch")!
+    static let cfEndpoint = URL(string: "https://api-5d158ee9.kuriyu.love/api/health/watch")!
     static let source = "aion_watch"
     // token 走构建注入（2026-08-19）：仓库转 public 前轮换，明文不再进源码。
     // Info.plist 的 WATCH_HEALTH_TOKEN 由 CI 用 GitHub Secrets 经 $(WATCH_HEALTH_TOKEN) 注入。
     static let token = Bundle.main.object(forInfoDictionaryKey: "WATCH_HEALTH_TOKEN") as? String ?? ""
 
-    /// 当前端点：LAN 优先；LAN 失败切隧道；隧道期间每 10 分钟回探 LAN（回家自动切回）
+    /// 当前端点：LAN 优先；出门走国内高速中转，不可达再切 CF 兜底；回家每 3 分钟回探 LAN
     static var endpoint: URL {
         EndpointSelector.shared.current
     }
 }
 
-/// 端点回退状态机（2026-08-24；2026-12-21 持久化当前端点）：
-/// - 请求失败 → 立即探另一端（GET /command 轻量探测，4s 超时），可达即切换并持久化；
-/// - 隧道上成功 → 每 3 分钟回探一次 LAN，通了切回（省得手表一直挂外网）。
+/// 端点回退状态机（2026-08-24；2026-12-21 持久化；2026-12-24 接入国内中转三端自动切换）：
+/// - 请求失败 → 按优先级依次探测其余端点（GET /command，4s 超时），可达即切换并持久化；
+/// - 外网期间每 3 分钟回探 LAN（回家切回内网）；在 CF 兜底时顺带回探国内中转。
 final class EndpointSelector: @unchecked Sendable {
     static let shared = EndpointSelector()
 
@@ -29,7 +30,14 @@ final class EndpointSelector: @unchecked Sendable {
 
     private init() {
         let mode = UserDefaults.standard.string(forKey: Self.modeKey)
-        _current = (mode == "tunnel") ? Config.tunnelEndpoint : Config.lanEndpoint
+        switch mode {
+        case "cf":
+            _current = Config.cfEndpoint
+        case "cn", "tunnel":
+            _current = Config.cnEndpoint
+        default:
+            _current = Config.lanEndpoint
+        }
     }
 
     var current: URL {
@@ -37,36 +45,42 @@ final class EndpointSelector: @unchecked Sendable {
         return _current
     }
 
-    /// 失败时调用：探另一端，可达则切换，返回切换后的端点
+    /// 失败时调用：按优先级探其余端点，可达则切换，返回切换后的端点
     func noteFailure() async -> URL {
-        let other = otherEndpoint()
-        if await Self.reachable(other) {
-            set(other)
+        let candidates = fallbackCandidates(excluding: current)
+        for cand in candidates {
+            if await Self.reachable(cand) {
+                set(cand)
+                return cand
+            }
         }
         return current
     }
 
-    /// 成功时调用：隧道上定期回探 LAN（回家自动切回）
+    /// 成功时调用：外网期间定期回探 LAN（回家自动切回），CF 兜底时也尝试回切国内中转
     func noteSuccess() {
-        guard shouldProbeLan() else { return }
+        guard shouldProbeBetterRoute() else { return }
+        let cur = current
         Task {
             if await Self.reachable(Config.lanEndpoint) {
                 set(Config.lanEndpoint)
+            } else if cur == Config.cfEndpoint, await Self.reachable(Config.cnEndpoint) {
+                set(Config.cnEndpoint)
             }
         }
     }
 
-    private func shouldProbeLan() -> Bool {
+    private func shouldProbeBetterRoute() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard _current == Config.tunnelEndpoint else { return false }
+        guard _current != Config.lanEndpoint else { return false }
         let now = Date()
         guard now.timeIntervalSince(lastLanProbeAt) >= lanProbeInterval else { return false }
         lastLanProbeAt = now
         return true
     }
 
-    private func otherEndpoint() -> URL {
-        current == Config.lanEndpoint ? Config.tunnelEndpoint : Config.lanEndpoint
+    private func fallbackCandidates(excluding cur: URL) -> [URL] {
+        [Config.lanEndpoint, Config.cnEndpoint, Config.cfEndpoint].filter { $0 != cur }
     }
 
     private func set(_ url: URL) {
@@ -76,7 +90,15 @@ final class EndpointSelector: @unchecked Sendable {
             return
         }
         _current = url
-        UserDefaults.standard.set(url == Config.tunnelEndpoint ? "tunnel" : "lan", forKey: Self.modeKey)
+        let mode: String
+        if url == Config.cnEndpoint {
+            mode = "cn"
+        } else if url == Config.cfEndpoint {
+            mode = "cf"
+        } else {
+            mode = "lan"
+        }
+        UserDefaults.standard.set(mode, forKey: Self.modeKey)
         lock.unlock()
         WatchLog.log("endpoint switch to \(url.host ?? "?")")
     }

@@ -10,6 +10,12 @@ final class Uploader: NSObject, URLSessionDataDelegate {
     static let shared = Uploader()
     static let sessionID = "com.example.collarwatch.upload"
     private static let pendingKey = "pendingAnchors"
+    private static let lastBatteryKey = "uploader.lastReportedBattery"
+    private static let lastBatteryStateKey = "uploader.lastReportedBatteryState"
+    private static let lastBatteryPingAtKey = "uploader.lastBatteryPingAt"
+    private let stateLock = NSLock()
+    private var pendingBattery: (Double, String)?
+    private var pendingSampleCount: Int = 0
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.background(withIdentifier: Self.sessionID)
@@ -22,13 +28,43 @@ final class Uploader: NSObject, URLSessionDataDelegate {
     // WKURLSessionRefreshBackgroundTask 的收尾闭包,didComplete 后调用
     var pendingSessionTask: (() -> Void)?
 
+    private func batteryStateString() -> String {
+        switch WKInterfaceDevice.current().batteryState {
+        case .unplugged: return "unplugged"
+        case .charging: return "charging"
+        case .full: return "full"
+        case .unknown: return "unknown"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private func shouldSendBatteryHeartbeat(battery: Double, state: String) -> Bool {
+        guard battery >= 0 else { return false }
+        guard state == "charging" || state == "full" || battery >= 0.99 else { return false }
+        let ud = UserDefaults.standard
+        let prevState = ud.string(forKey: Self.lastBatteryStateKey) ?? ""
+        let prevBat = ud.object(forKey: Self.lastBatteryKey) as? Double ?? -1
+        let lastPing = ud.object(forKey: Self.lastBatteryPingAtKey) as? Date ?? .distantPast
+        if state != prevState { return true }
+        if prevBat < 0 || abs(battery - prevBat) >= 0.05 { return true }
+        let minInterval: TimeInterval = (state == "full" || battery >= 0.99) ? 60 * 60 : 15 * 60
+        return Date().timeIntervalSince(lastPing) >= minInterval
+    }
+
     func send(samples: [Sample], pendingAnchors: [String: Data]) throws {
         WatchLog.log("send \(samples.count) samples")
-        guard !samples.isEmpty else {
-            // 空批也提交游标:没有新样本时游标照常前进,避免下次重查旧区间
+        let battery = WKInterfaceDevice.current().batteryLevel
+        let bState = batteryStateString()
+
+        if samples.isEmpty {
+            // 空批照常提交游标；若手表正在充电/刚充满，发一条轻量电量心跳
             HealthCollector.commit(anchors: pendingAnchors)
-            return
+            guard shouldSendBatteryHeartbeat(battery: Double(battery), state: bState) else {
+                return
+            }
+            WatchLog.log("send battery heartbeat bat=\(Int(battery * 100))% state=\(bState)")
         }
+
         let iso = ISO8601DateFormatter()
         let payload: [String: Any] = [
             "source": Config.source,
@@ -36,8 +72,9 @@ final class Uploader: NSObject, URLSessionDataDelegate {
             // 客户端日志随行(2026-08-19):服务端落盘 data/watch_client_logs.log,
             // 挂起时段发生了什么由下一次成功 POST 带出
             "log": WatchLog.dump(),
-            // 电量感知(2026-08-20):服务端存最新电量,低电量提醒徐聿、断流告警豁免
-            "battery": WKInterfaceDevice.current().batteryLevel,
+            // 电量感知(2026-08-20; 2026-12-24 增加充电状态供充满电通知):
+            "battery": battery,
+            "battery_state": bState,
             // APNs token 随行(2026-08-21):token 轮换自动同步,服务器拿来发静默心跳
             "apns_token": UserDefaults.standard.string(forKey: "apns.token") ?? "",
         ]
@@ -48,14 +85,25 @@ final class Uploader: NSObject, URLSessionDataDelegate {
 
         // 覆盖窗口:后台任务由系统串行调度,与手动触发重叠的概率极小;
         // 即便覆盖也只是丢一次游标提交,下次重查重传,幂等安全。
-        UserDefaults.standard.set(pendingAnchors, forKey: Self.pendingKey)
+        if !samples.isEmpty {
+            UserDefaults.standard.set(pendingAnchors, forKey: Self.pendingKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.pendingKey)
+        }
+
+        stateLock.lock()
+        pendingBattery = (Double(battery), bState)
+        pendingSampleCount = samples.count
+        stateLock.unlock()
 
         var req = URLRequest(url: Config.endpoint)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(Config.token, forHTTPHeaderField: "X-Health-Token")
         session.uploadTask(with: req, fromFile: tmp).resume()
-        Status.shared.note(sent: samples.count)
+        if !samples.isEmpty {
+            Status.shared.note(sent: samples.count)
+        }
     }
 
     // WKURLSessionRefreshBackgroundTask 到来时重建同名会话以接住 delegate 回调
@@ -63,9 +111,21 @@ final class Uploader: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let code = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        stateLock.lock()
+        let batSnapshot = pendingBattery
+        pendingBattery = nil
+        pendingSampleCount = 0
+        stateLock.unlock()
+
         if error == nil, (200..<300).contains(code) {
             if let anchors = UserDefaults.standard.dictionary(forKey: Self.pendingKey) as? [String: Data] {
                 HealthCollector.commit(anchors: anchors)
+            }
+            if let (bat, bst) = batSnapshot, bat >= 0 {
+                let ud = UserDefaults.standard
+                ud.set(bat, forKey: Self.lastBatteryKey)
+                ud.set(bst, forKey: Self.lastBatteryStateKey)
+                ud.set(Date(), forKey: Self.lastBatteryPingAtKey)
             }
             Status.shared.note(success: Date())
             WatchLog.log("upload ok code=\(code)")

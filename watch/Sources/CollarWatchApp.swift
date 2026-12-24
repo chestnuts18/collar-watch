@@ -74,7 +74,10 @@ final class Status: ObservableObject {
 struct StatusView: View {
     @StateObject private var status = Status.shared
     @StateObject private var measurer = WorkoutMeasurer.shared
+    @StateObject private var liveWorkout = LiveWorkoutManager.shared
     @State private var busy = false
+    @State private var showWorkoutPicker = false
+    @State private var showEndConfirm = false
 
     private var notifLabel: String {
         switch status.notifAuthorized {
@@ -84,88 +87,191 @@ struct StatusView: View {
         }
     }
 
+    private func formatElapsed(_ secs: Int) -> String {
+        let h = secs / 3600
+        let m = (secs % 3600) / 60
+        let s = secs % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    Image(systemName: "heart.circle.fill").foregroundStyle(.pink)
-                    Text("徐聿").font(.footnote.weight(.semibold))
-                }
+                if liveWorkout.isActive {
+                    HStack(spacing: 4) {
+                        Image(systemName: liveWorkout.currentPreset.icon)
+                            .foregroundStyle(.pink)
+                        Text(liveWorkout.currentPreset.title)
+                            .font(.footnote.weight(.semibold))
+                        Spacer()
+                        Text(formatElapsed(liveWorkout.elapsedSeconds))
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
 
-                // 服务端下过测量指令时自动进入,佩戴者零操作
-                if measurer.measuring {
-                    VStack(spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
                         Image(systemName: "heart.fill")
                             .foregroundStyle(.pink)
-                            .symbolEffect(.pulse)
-                        Text(measurer.currentHeartRate > 0
-                             ? "\(Int(measurer.currentHeartRate)) bpm" : "…")
-                            .font(.title3.weight(.semibold))
-                        Text("测量中 · 还剩 \(measurer.secondsLeft)s")
-                            .font(.caption2).foregroundStyle(.secondary)
+                            .symbolEffect(.pulse, isActive: !liveWorkout.isPaused)
+                        Text(liveWorkout.currentHeartRate > 0
+                             ? "\(Int(liveWorkout.currentHeartRate))"
+                             : "…")
+                            .font(.system(size: 30, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                        if liveWorkout.currentHeartRate > 0 {
+                            Text("bpm")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(.vertical, 2)
-                }
 
-                Group {
-                    if let at = status.lastSuccess {
-                        Text("上次 \(at.formatted(date: .omitted, time: .shortened)) · \(status.lastBatchSize) 条")
-                    } else {
-                        Text("还没有成功上报过")
+                    Text("\(Int(liveWorkout.activeEnergyKcal)) 千卡"
+                         + (liveWorkout.isPaused ? " · 已暂停" : ""))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if liveWorkout.ending {
+                        Text("正在保存收尾…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if let err = liveWorkout.syncError {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    } else if let syncAt = liveWorkout.lastSyncAt {
+                        Text("已直播 \(syncAt.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
                     }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
 
-                if let wake = status.lastBackgroundWake {
-                    Text("自动醒来 \(wake.formatted(date: .omitted, time: .shortened))")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-                if let f = status.lastFailure {
-                    Text(f).font(.caption2).foregroundStyle(.red)
-                }
+                    HStack(spacing: 6) {
+                        Button(liveWorkout.isPaused ? "继续" : "暂停") {
+                            liveWorkout.togglePause()
+                        }
+                        .disabled(liveWorkout.ending)
 
-                Button(busy ? "上报中…" : "立即上报") {
-                    busy = true
-                    Task {
-                        Scheduler.scheduleNext()
-                        await Scheduler.runCycle(foreground: true, force: true)
-                        busy = false
+                        Button("结束") {
+                            showEndConfirm = true
+                        }
+                        .tint(.red)
+                        .disabled(liveWorkout.ending)
                     }
-                }
-                .disabled(busy)
+                    .font(.footnote)
+                } else {
+                    HStack(spacing: 4) {
+                        Image(systemName: "heart.circle.fill").foregroundStyle(.pink)
+                        Text("徐聿").font(.footnote.weight(.semibold))
+                    }
 
-                Button(status.authorized ? "已请求授权 ✓" : "健康数据授权") {
-                    Task {
-                        do {
-                            try await HealthCollector.shared.requestAuthorization()
-                            status.authorized = true
-                        } catch {
-                            status.note(failure: -1, message: error.localizedDescription)
+                    // 服务端下过测量指令时自动进入,佩戴者零操作
+                    if measurer.measuring {
+                        VStack(spacing: 2) {
+                            Image(systemName: "heart.fill")
+                                .foregroundStyle(.pink)
+                                .symbolEffect(.pulse)
+                            Text(measurer.currentHeartRate > 0
+                                 ? "\(Int(measurer.currentHeartRate)) bpm" : "…")
+                                .font(.title3.weight(.semibold))
+                            Text("测量中 · 还剩 \(measurer.secondsLeft)s")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Group {
+                        if let at = status.lastSuccess {
+                            Text("上次 \(at.formatted(date: .omitted, time: .shortened)) · \(status.lastBatchSize) 条")
+                        } else {
+                            Text("还没有成功上报过")
                         }
                     }
-                }
-                .font(.footnote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
 
-                // 通知授权(2026-08-21 排查):启动流程里的授权请求从未弹过框,
-                // 改成用户主动点按请求;系统仍不弹就退 provisional 免弹授权
-                Button(notifLabel) {
-                    Task {
-                        let center = UNUserNotificationCenter.current()
-                        _ = try? await center.requestAuthorization(options: [.alert, .sound])
-                        var s = await center.notificationSettings()
-                        WatchLog.log("notif auth status=\(s.authorizationStatus.rawValue)")
-                        if s.authorizationStatus == .notDetermined {
-                            _ = try? await center.requestAuthorization(options: [.provisional])
-                            s = await center.notificationSettings()
-                            WatchLog.log("notif provisional status=\(s.authorizationStatus.rawValue)")
-                        }
-                        status.notifAuthorized = (s.authorizationStatus == .authorized
-                                                  || s.authorizationStatus == .provisional)
+                    if let wake = status.lastBackgroundWake {
+                        Text("自动醒来 \(wake.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption2).foregroundStyle(.secondary)
                     }
+                    if let f = status.lastFailure {
+                        Text(f).font(.caption2).foregroundStyle(.red)
+                    }
+
+                    Button {
+                        showWorkoutPicker = true
+                    } label: {
+                        Label("开始运动", systemImage: "figure.run")
+                    }
+                    .tint(.pink)
+                    .disabled(measurer.measuring || busy)
+
+                    Button(busy ? "上报中…" : "立即上报") {
+                        busy = true
+                        Task {
+                            Scheduler.scheduleNext()
+                            await Scheduler.runCycle(foreground: true, force: true)
+                            busy = false
+                        }
+                    }
+                    .disabled(busy)
+
+                    Button(status.authorized ? "已请求授权 ✓" : "健康数据授权") {
+                        Task {
+                            do {
+                                try await HealthCollector.shared.requestAuthorization()
+                                status.authorized = true
+                            } catch {
+                                status.note(failure: -1, message: error.localizedDescription)
+                            }
+                        }
+                    }
+                    .font(.footnote)
+
+                    // 通知授权(2026-08-21 排查):启动流程里的授权请求从未弹过框,
+                    // 改成用户主动点按请求;系统仍不弹就退 provisional 免弹授权
+                    Button(notifLabel) {
+                        Task {
+                            let center = UNUserNotificationCenter.current()
+                            _ = try? await center.requestAuthorization(options: [.alert, .sound])
+                            var s = await center.notificationSettings()
+                            WatchLog.log("notif auth status=\(s.authorizationStatus.rawValue)")
+                            if s.authorizationStatus == .notDetermined {
+                                _ = try? await center.requestAuthorization(options: [.provisional])
+                                s = await center.notificationSettings()
+                                WatchLog.log("notif provisional status=\(s.authorizationStatus.rawValue)")
+                            }
+                            status.notifAuthorized = (s.authorizationStatus == .authorized
+                                                      || s.authorizationStatus == .provisional)
+                        }
+                    }
+                    .font(.footnote)
                 }
-                .font(.footnote)
             }
+        }
+        .sheet(isPresented: $showWorkoutPicker) {
+            NavigationStack {
+                List(LiveWorkoutManager.WorkoutPreset.allCases) { preset in
+                    Button {
+                        showWorkoutPicker = false
+                        liveWorkout.start(preset: preset)
+                    } label: {
+                        Label(preset.title, systemImage: preset.icon)
+                    }
+                }
+                .navigationTitle("选运动类型")
+            }
+        }
+        .confirmationDialog("结束本次运动？", isPresented: $showEndConfirm, titleVisibility: .visible) {
+            Button("保存并结束") {
+                Task { await liveWorkout.end(save: true) }
+            }
+            Button("放弃本次", role: .destructive) {
+                Task { await liveWorkout.end(save: false) }
+            }
+            Button("继续练", role: .cancel) {}
         }
         .task {
             // 前台轻轮询:app 开着时每 15 秒问一次指令。

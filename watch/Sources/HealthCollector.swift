@@ -55,9 +55,47 @@ final class HealthCollector {
     var readTypes: Set<HKObjectType> { Set(deliverySampleTypes.map { $0 as HKObjectType }) }
 
     func requestAuthorization() async throws {
-        // workout 写权限是 HKLiveWorkoutBuilder.beginCollection 的门票(实时测量用)
-        try await store.requestAuthorization(toShare: [HKObjectType.workoutType()],
-                                             read: readTypes)
+        // workout + 活动能量/心率/距离写权限：供实时运动模式写入苹果健康并闭环三环
+        var share: Set<HKSampleType> = [HKObjectType.workoutType()]
+        let shareIds: [HKQuantityTypeIdentifier] = [
+            .activeEnergyBurned,
+            .heartRate,
+            .distanceWalkingRunning,
+        ]
+        for id in shareIds {
+            if let t = HKObjectType.quantityType(forIdentifier: id) {
+                share.insert(t)
+            }
+        }
+        try await store.requestAuthorization(toShare: share, read: readTypes)
+    }
+
+    /// 快速查询最新 1 条心率样本，供后台投递判断当前是否处于高心率运动态
+    func fetchLatestHeartRate(timeout: TimeInterval = 2.5) async -> (bpm: Double, at: Date)? {
+        guard let hrType = HKObjectType.quantityType(forIdentifier: .heartRate) else { return nil }
+        return await withCheckedContinuation { cont in
+            let state = LatestHRQueryState(cont)
+            let timeoutItem = DispatchWorkItem {
+                _ = state.finish(nil)
+            }
+            let sort = NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)
+            let q = HKSampleQuery(
+                sampleType: hrType,
+                predicate: nil,
+                limit: 1,
+                sortDescriptors: [sort]
+            ) { _, rows, _ in
+                timeoutItem.cancel()
+                guard let qs = rows?.first as? HKQuantitySample else {
+                    _ = state.finish(nil)
+                    return
+                }
+                let bpm = qs.quantity.doubleValue(for: HKUnit(from: "count/min"))
+                _ = state.finish((bpm, qs.endDate))
+            }
+            store.execute(q)
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
+        }
     }
 
     // 返回 (新样本, 待提交游标)。游标编码后交 Uploader,200 后 commit。
@@ -150,6 +188,25 @@ private final class AnchoredQueryState: @unchecked Sendable {
         resumed = true
         lock.unlock()
         cont.resume(with: result)
+        return true
+    }
+}
+
+private final class LatestHRQueryState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+    private let cont: CheckedContinuation<(bpm: Double, at: Date)?, Never>
+
+    init(_ cont: CheckedContinuation<(bpm: Double, at: Date)?, Never>) {
+        self.cont = cont
+    }
+
+    func finish(_ value: (bpm: Double, at: Date)?) -> Bool {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return false }
+        resumed = true
+        lock.unlock()
+        cont.resume(returning: value)
         return true
     }
 }

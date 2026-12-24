@@ -21,6 +21,13 @@ enum Scheduler {
         if let cmd = await CommandFetcher.fetch(),
            cmd.command == "measure_heart_rate",
            let cid = cmd.command_id {
+            if LiveWorkoutManager.shared.activeSnapshot {
+                let res = LiveWorkoutManager.shared.snapshotForMeasureCommand()
+                await CommandFetcher.postResult(commandID: cid, result: res)
+                CommandFetcher.markCompleted(cid)
+                WatchLog.log("measure_heart_rate answered from live workout")
+                return
+            }
             if foreground {
                 let secs = cmd.duration_seconds ?? 30
                 await MainActor.run {
@@ -40,6 +47,10 @@ enum Scheduler {
     // collect 12s / sleep 10s 竞速,超时放弃该环但不挡上传与收尾。
     private static let cycleState = CycleState()
     static var lastActivityAt: Date { cycleState.lastCompletedAt }
+    static var isServerWorkoutActive: Bool { cycleState.isServerWorkoutActive() }
+    static func setServerWorkoutActive(_ active: Bool) {
+        cycleState.setServerWorkoutActive(active)
+    }
 
     static func runCycle(foreground: Bool = true, skipCommand: Bool = false, force: Bool = false) async {
         // 链自愈(2026-09-03; 2026-12-21 加锁防连打):任何唤醒发现 45 分钟没 bg wake
@@ -106,6 +117,20 @@ private final class CycleState: @unchecked Sendable {
     private var inFlightSince = Date.distantPast
     private var lastCompletedCycleAt = Date.distantPast
     private var lastRearmAt = Date.distantPast
+    private var serverWorkoutActive = false
+    private var serverWorkoutUpdatedAt = Date.distantPast
+
+    func setServerWorkoutActive(_ active: Bool, now: Date = Date()) {
+        lock.lock(); defer { lock.unlock() }
+        serverWorkoutActive = active
+        serverWorkoutUpdatedAt = now
+    }
+
+    func isServerWorkoutActive(now: Date = Date()) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard serverWorkoutActive else { return false }
+        return now.timeIntervalSince(serverWorkoutUpdatedAt) < 3 * 3600
+    }
 
     var lastCompletedAt: Date {
         lock.lock(); defer { lock.unlock() }
@@ -201,6 +226,10 @@ final class ExtensionDelegate: NSObject, WKApplicationDelegate, UNUserNotificati
         // 自上线(08-20)起从未生效(26 天零触发)。必须显式开启。
         WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
         WatchLog.log("battery monitoring on")
+    }
+
+    func handleActiveWorkoutRecovery() {
+        LiveWorkoutManager.shared.recoverActiveWorkout()
     }
 
     // 前台也显示横幅(2026-08-21):没有这个回调,app 在前台时推送横幅被吞

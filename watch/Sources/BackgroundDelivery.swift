@@ -31,11 +31,40 @@ final class BackgroundDelivery: @unchecked Sendable {
                     completion()
                     return
                 }
-                // 2026-12-21：距离上次真正成功/完成周期 <20 分钟时直接静默释放 completion，
-                // 不记日志、不写 UserDefaults，彻底消灭 1 天 600+ 条观察者风暴。
-                let lastOk = max(Status.shared.lastSuccess ?? .distantPast, Scheduler.lastActivityAt)
-                if Date().timeIntervalSince(lastOk) < 20 * 60 {
+                if LiveWorkoutManager.shared.activeSnapshot {
                     completion()
+                    return
+                }
+                // 2026-12-21：距离上次真正成功/完成周期 <20 分钟时直接静默释放 completion；
+                // 2026-12-24：运动状态放行——心率样本在 3~20 分钟窗口内，若最新心率 ≥110 且在 5 分钟内，
+                // 或服务端已标记正在运动中，放行 1 次抢占同步，平时静息仍保持 20 分钟省电门。
+                let lastOk = max(Status.shared.lastSuccess ?? .distantPast, Scheduler.lastActivityAt)
+                let age = Date().timeIntervalSince(lastOk)
+                let isHR = (type.identifier == HKQuantityTypeIdentifier.heartRate.rawValue)
+                if age < 20 * 60 {
+                    if !isHR || age < 3 * 60 {
+                        completion()
+                        return
+                    }
+                    let guard_ = CompletionGuard()
+                    let fallback = DispatchWorkItem {
+                        if guard_.run(completion) {
+                            WatchLog.log("observer completion forced \(type.identifier)")
+                        }
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: fallback)
+                    Task {
+                        let latest = await HealthCollector.shared.fetchLatestHeartRate(timeout: 2.5)
+                        let recentHighHR = latest.map {
+                            Date().timeIntervalSince($0.at) < 5 * 60 && $0.bpm >= 110
+                        } ?? false
+                        if (recentHighHR || Scheduler.isServerWorkoutActive), self.tryClaimRescue() {
+                            WatchLog.log("delivery workout/high-hr wake bpm=\(Int(latest?.bpm ?? 0)) srv=\(Scheduler.isServerWorkoutActive)")
+                            await Scheduler.runCycle(foreground: false, skipCommand: true)
+                        }
+                        fallback.cancel()
+                        _ = guard_.run(completion)
+                    }
                     return
                 }
                 // 同秒 12 个 observer 并发触发时，仅允许 1 个抢占执行救援采集
