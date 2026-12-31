@@ -10,6 +10,7 @@ struct WatchSummaryPayload: Codable {
     let level: String?
     let level_short: String?
     let hrv_ms: Double?
+    let hrv_latest_at: Double?
     let rhr_bpm: Double?
     let vitals_status: String?
     let vitals_outliers: Int?

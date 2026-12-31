@@ -1,6 +1,7 @@
 import SwiftUI
 import HealthKit
 import UserNotifications
+import WatchKit
 
 @main
 struct CollarWatchApp: App {
@@ -150,6 +151,31 @@ struct StatusView: View {
         return String(format: "%02d:%02d", m, s)
     }
 
+    private func heroSubline(summary s: WatchSummaryPayload?) -> String {
+        guard let s = s else { return "抬腕等待同步数据…" }
+        var parts: [String] = []
+        if let ts = s.hrv_latest_at, let hrv = s.hrv_ms {
+            let tm = Date(timeIntervalSince1970: ts).formatted(date: .omitted, time: .shortened)
+            parts.append("\(tm) · \(Int(hrv.rounded()))ms")
+        } else if let hrv = s.hrv_ms {
+            parts.append("\(Int(hrv.rounded()))ms")
+        } else if let bat = s.battery {
+            parts.append("⚡\(bat)分")
+        }
+        if let st = s.stress {
+            parts.append("压力\(st)")
+        }
+        return parts.isEmpty ? (s.prescription_short ?? "已连线") : parts.joined(separator: " · ")
+    }
+
+    private func heroTopRight(summary s: WatchSummaryPayload?) -> String {
+        guard let s = s else { return "HRV" }
+        if let bat = s.battery {
+            return "⚡\(bat)"
+        }
+        return "HRV"
+    }
+
     var body: some View {
         Group {
             if liveWorkout.isActive {
@@ -218,12 +244,71 @@ struct StatusView: View {
                     }
                 }
             } else {
+                let emote = resolveKuriEmote(summary: summaryClient.summary)
                 TabView {
+                    ZStack {
+                        RadialGradient(
+                            colors: [emote.bgGlowColor.opacity(0.46), Color.black],
+                            center: .center,
+                            startRadius: 6,
+                            endRadius: 118
+                        )
+                        .ignoresSafeArea()
+
+                        VStack(spacing: 3) {
+                            HStack {
+                                if measurer.measuring {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "heart.fill")
+                                            .foregroundStyle(.pink)
+                                            .symbolEffect(.pulse)
+                                        Text(measurer.currentHeartRate > 0 ? "\(Int(measurer.currentHeartRate))" : "…")
+                                            .monospacedDigit()
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                } else {
+                                    Text("徐聿")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(heroTopRight(summary: summaryClient.summary))
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 8)
+
+                            Spacer(minLength: 0)
+
+                            AnimatedKuriView(emoteKey: emote.key)
+                                .frame(width: 96, height: 96)
+                                .onTapGesture {
+                                    WKInterfaceDevice.current().play(.click)
+                                    Task { await WatchSummaryClient.shared.refresh(reloadWidget: true) }
+                                }
+
+                            Text(emote.title)
+                                .font(.system(size: 19, weight: .bold, design: .rounded))
+                                .foregroundStyle(emote.tintColor)
+                                .lineLimit(1)
+
+                            Text(heroSubline(summary: summaryClient.summary))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+
+                            Text("左滑打卡 →")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.bottom, 4)
+                    }
+
                     ScrollView {
                         VStack(spacing: 6) {
                             HStack(spacing: 4) {
                                 Image(systemName: "heart.circle.fill").foregroundStyle(.pink)
-                                Text("徐聿").font(.footnote.weight(.semibold))
+                                Text("体力 & 体感").font(.footnote.weight(.semibold))
                             }
 
                             // 服务端下过测量指令时自动进入,佩戴者零操作
@@ -314,7 +399,7 @@ struct StatusView: View {
                             .buttonStyle(.bordered)
                             .disabled(summaryClient.checkinBusy)
 
-                            Text("左划记心情 / 运动 →")
+                            Text("再左滑记心情 / 运动 →")
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                         }
