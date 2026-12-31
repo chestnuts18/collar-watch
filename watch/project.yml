@@ -101,6 +101,7 @@ targets:
       properties:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        WATCH_HEALTH_TOKEN: $(WATCH_HEALTH_TOKEN)
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.chestnuts.collarwatch.watch.widget
@@ -111,3 +112,4 @@ targets:
         SKIP_INSTALL: YES
         CURRENT_PROJECT_VERSION: 1
         MARKETING_VERSION: 0.1.0
+        WATCH_HEALTH_TOKEN: ""

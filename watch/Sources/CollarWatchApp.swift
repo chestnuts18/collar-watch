@@ -15,6 +15,7 @@ struct CollarWatchApp: App {
                 if phase == .active {
                     Scheduler.scheduleNext()
                     Task { await Scheduler.runCycle(foreground: true, force: true) }
+                    Task { await WatchSummaryClient.shared.refresh() }
                 }
             }
     }
@@ -75,9 +76,16 @@ struct StatusView: View {
     @StateObject private var status = Status.shared
     @StateObject private var measurer = WorkoutMeasurer.shared
     @StateObject private var liveWorkout = LiveWorkoutManager.shared
+    @StateObject private var summaryClient = WatchSummaryClient.shared
     @State private var busy = false
     @State private var showWorkoutPicker = false
     @State private var showEndConfirm = false
+
+    private func batteryTint(_ score: Int) -> Color {
+        if score >= 75 { return .green }
+        if score >= 50 { return .orange }
+        return .red
+    }
 
     private var notifLabel: String {
         switch status.notifAuthorized {
@@ -182,6 +190,61 @@ struct StatusView: View {
                         .padding(.vertical, 2)
                     }
 
+                    if let s = summaryClient.summary, let bat = s.battery {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "bolt.fill")
+                                    .foregroundStyle(batteryTint(bat))
+                                Text("电量 \(bat)")
+                                    .font(.headline.weight(.bold))
+                                    .foregroundStyle(batteryTint(bat))
+                                if let lvl = s.level_short, !lvl.isEmpty {
+                                    Text(lvl)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if s.vitals_status == "alert" {
+                                    Text("⚠️\(s.vitals_outliers ?? 2)")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                            if let rx = s.prescription_short, !rx.isEmpty {
+                                Text(rx)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(7)
+                        .background(Color.secondary.opacity(0.16))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    VStack(spacing: 4) {
+                        HStack(spacing: 4) {
+                            Button("✨满血") {
+                                Task { await summaryClient.sendCheckin(tag: "energized") }
+                            }
+                            Button("😮‍💨累了") {
+                                Task { await summaryClient.sendCheckin(tag: "tired") }
+                            }
+                        }
+                        HStack(spacing: 4) {
+                            Button("🤕头疼") {
+                                Task { await summaryClient.sendCheckin(tag: "headache") }
+                            }
+                            Button("🩸不适") {
+                                Task { await summaryClient.sendCheckin(tag: "period_pain") }
+                            }
+                        }
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.bordered)
+                    .disabled(summaryClient.checkinBusy)
+
                     Group {
                         if let at = status.lastSuccess {
                             Text("上次 \(at.formatted(date: .omitted, time: .shortened)) · \(status.lastBatchSize) 条")
@@ -274,6 +337,7 @@ struct StatusView: View {
             Button("继续练", role: .cancel) {}
         }
         .task {
+            await WatchSummaryClient.shared.refresh()
             // 前台轻轮询:app 开着时每 15 秒问一次指令。
             // 没有这个循环,后台任务先把指令标"已见"却不敢开测,
             // 就得等佩戴者重进 app 才会开始。离屏自动取消。
