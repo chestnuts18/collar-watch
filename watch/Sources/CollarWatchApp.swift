@@ -87,6 +87,15 @@ struct StatusView: View {
         return .red
     }
 
+    @ViewBuilder
+    private func checkinButton(_ title: String, tag: String) -> some View {
+        let isSelected = summaryClient.summary?.checkin_tag == tag
+        Button(title) {
+            Task { await summaryClient.sendCheckin(tag: tag) }
+        }
+        .tint(isSelected ? Color.blue : nil)
+    }
+
     private var notifLabel: String {
         switch status.notifAuthorized {
         case .some(true): return "通知已授权 ✓"
@@ -225,20 +234,18 @@ struct StatusView: View {
 
                     VStack(spacing: 4) {
                         HStack(spacing: 4) {
-                            Button("✨满血") {
-                                Task { await summaryClient.sendCheckin(tag: "energized") }
-                            }
-                            Button("😮‍💨累了") {
-                                Task { await summaryClient.sendCheckin(tag: "tired") }
-                            }
+                            checkinButton("✨满血", tag: "energized")
+                            checkinButton("😐正常", tag: "normal")
                         }
                         HStack(spacing: 4) {
-                            Button("🤕头疼") {
-                                Task { await summaryClient.sendCheckin(tag: "headache") }
-                            }
-                            Button("🩸不适") {
-                                Task { await summaryClient.sendCheckin(tag: "period_pain") }
-                            }
+                            checkinButton("😮‍💨累了", tag: "tired")
+                            checkinButton("🤕头疼", tag: "headache")
+                        }
+                        checkinButton("🩸姨妈不适", tag: "period_pain")
+                        if let fb = summaryClient.lastCheckinFeedback, !fb.isEmpty {
+                            Text(fb)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     .font(.caption2)
