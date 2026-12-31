@@ -54,8 +54,7 @@ final class HealthCollector {
 
     var readTypes: Set<HKObjectType> { Set(deliverySampleTypes.map { $0 as HKObjectType }) }
 
-    func requestAuthorization() async throws {
-        // workout + 活动能量/心率/距离写权限：供实时运动模式写入苹果健康并闭环三环
+    var shareTypes: Set<HKSampleType> {
         var share: Set<HKSampleType> = [HKObjectType.workoutType()]
         let shareIds: [HKQuantityTypeIdentifier] = [
             .activeEnergyBurned,
@@ -67,7 +66,22 @@ final class HealthCollector {
                 share.insert(t)
             }
         }
-        try await store.requestAuthorization(toShare: share, read: readTypes)
+        return share
+    }
+
+    func requestAuthorization() async throws {
+        // workout + 活动能量/心率/距离写权限：供实时运动模式写入苹果健康并闭环三环
+        try await store.requestAuthorization(toShare: shareTypes, read: readTypes)
+    }
+
+    func isAuthorizationSatisfied() async -> Bool {
+        guard let reqStatus = try? await store.statusForAuthorizationRequest(
+            toShare: shareTypes,
+            read: readTypes
+        ) else {
+            return false
+        }
+        return reqStatus == .unnecessary
     }
 
     /// 快速查询最新 1 条心率样本，供后台投递判断当前是否处于高心率运动态

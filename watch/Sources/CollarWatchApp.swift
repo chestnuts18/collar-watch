@@ -16,6 +16,7 @@ struct CollarWatchApp: App {
                     Scheduler.scheduleNext()
                     Task { await Scheduler.runCycle(foreground: true, force: true) }
                     Task { await WatchSummaryClient.shared.refresh() }
+                    Task { await Status.shared.refreshPermissions() }
                 }
             }
     }
@@ -37,6 +38,25 @@ final class Status: ObservableObject {
         lastBatchSize = ud.integer(forKey: "st.lastBatch")
         lastFailure = ud.string(forKey: "st.lastFailure")
         lastBackgroundWake = ud.object(forKey: "st.lastBgWake") as? Date
+        authorized = ud.bool(forKey: "st.hkAuthorized")
+    }
+
+    func setHealthAuthorized(_ ok: Bool) {
+        DispatchQueue.main.async {
+            self.authorized = ok
+            UserDefaults.standard.set(ok, forKey: "st.hkAuthorized")
+        }
+    }
+
+    func refreshPermissions() async {
+        let hkOk = await HealthCollector.shared.isAuthorizationSatisfied()
+        let s = await UNUserNotificationCenter.current().notificationSettings()
+        let notifOk = (s.authorizationStatus == .authorized || s.authorizationStatus == .provisional)
+        await MainActor.run {
+            self.authorized = hkOk
+            UserDefaults.standard.set(hkOk, forKey: "st.hkAuthorized")
+            self.notifAuthorized = notifOk
+        }
     }
 
     // 定时链专用观测:后台被系统叫醒的时刻。真机上这行时间在动=定时导出活着。
@@ -288,36 +308,40 @@ struct StatusView: View {
                     }
                     .disabled(busy)
 
-                    Button(status.authorized ? "已请求授权 ✓" : "健康数据授权") {
-                        Task {
-                            do {
-                                try await HealthCollector.shared.requestAuthorization()
-                                status.authorized = true
-                            } catch {
-                                status.note(failure: -1, message: error.localizedDescription)
+                    if !status.authorized {
+                        Button("健康数据授权") {
+                            Task {
+                                do {
+                                    try await HealthCollector.shared.requestAuthorization()
+                                    status.setHealthAuthorized(true)
+                                } catch {
+                                    status.note(failure: -1, message: error.localizedDescription)
+                                }
                             }
                         }
+                        .font(.footnote)
                     }
-                    .font(.footnote)
 
                     // 通知授权(2026-08-21 排查):启动流程里的授权请求从未弹过框,
                     // 改成用户主动点按请求;系统仍不弹就退 provisional 免弹授权
-                    Button(notifLabel) {
-                        Task {
-                            let center = UNUserNotificationCenter.current()
-                            _ = try? await center.requestAuthorization(options: [.alert, .sound])
-                            var s = await center.notificationSettings()
-                            WatchLog.log("notif auth status=\(s.authorizationStatus.rawValue)")
-                            if s.authorizationStatus == .notDetermined {
-                                _ = try? await center.requestAuthorization(options: [.provisional])
-                                s = await center.notificationSettings()
-                                WatchLog.log("notif provisional status=\(s.authorizationStatus.rawValue)")
+                    if status.notifAuthorized != true {
+                        Button(notifLabel) {
+                            Task {
+                                let center = UNUserNotificationCenter.current()
+                                _ = try? await center.requestAuthorization(options: [.alert, .sound])
+                                var s = await center.notificationSettings()
+                                WatchLog.log("notif auth status=\(s.authorizationStatus.rawValue)")
+                                if s.authorizationStatus == .notDetermined {
+                                    _ = try? await center.requestAuthorization(options: [.provisional])
+                                    s = await center.notificationSettings()
+                                    WatchLog.log("notif provisional status=\(s.authorizationStatus.rawValue)")
+                                }
+                                status.notifAuthorized = (s.authorizationStatus == .authorized
+                                                          || s.authorizationStatus == .provisional)
                             }
-                            status.notifAuthorized = (s.authorizationStatus == .authorized
-                                                      || s.authorizationStatus == .provisional)
                         }
+                        .font(.footnote)
                     }
-                    .font(.footnote)
                 }
             }
         }
@@ -344,6 +368,7 @@ struct StatusView: View {
             Button("继续练", role: .cancel) {}
         }
         .task {
+            await status.refreshPermissions()
             await WatchSummaryClient.shared.refresh()
             // 前台轻轮询:app 开着时每 15 秒问一次指令。
             // 没有这个循环,后台任务先把指令标"已见"却不敢开测,
