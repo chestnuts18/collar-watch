@@ -184,31 +184,60 @@ private func resolveWidgetKuri(entry: CollarEntry) -> WidgetKuriState {
 }
 
 private struct StressGradientBar: View {
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let stress: Int
 
     var body: some View {
         GeometryReader { geo in
             let w = max(24, geo.size.width)
             let pct = max(0.0, min(1.0, Double(stress) / 100.0))
+            let fillW = max(8, w * pct)
             let knobX = max(0, min(w - 9, w * pct - 4.5))
             ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [.green, .yellow, .orange, .red],
-                            startPoint: .leading,
-                            endPoint: .trailing
+                if renderingMode == .fullColor {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [.green, .yellow, .orange, .red],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
                         )
-                    )
-                    .frame(height: 6)
-                Circle()
-                    .fill(Color.white)
-                    .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1.5))
-                    .frame(width: 9, height: 9)
-                    .offset(x: knobX)
+                        .frame(height: 6)
+                    Circle()
+                        .fill(Color.white)
+                        .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1.5))
+                        .frame(width: 9, height: 9)
+                        .offset(x: knobX)
+                } else {
+                    Capsule()
+                        .fill(Color.white.opacity(0.28))
+                        .frame(height: 6)
+                    Capsule()
+                        .fill(Color.white.opacity(0.85))
+                        .frame(width: fillW, height: 6)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 9, height: 9)
+                        .offset(x: knobX)
+                }
             }
         }
         .frame(height: 10)
+    }
+}
+
+@ViewBuilder
+private func kuriWidgetImage(key: String) -> some View {
+    if #available(watchOS 11.0, *) {
+        Image("kuri_\(key)")
+            .resizable()
+            .widgetAccentedRenderingMode(.fullColor)
+            .scaledToFit()
+    } else {
+        Image("kuri_\(key)")
+            .resizable()
+            .scaledToFit()
     }
 }
 
@@ -246,9 +275,7 @@ struct CollarComplicationView: View {
             case .accessoryRectangular:
                 let kuri = resolveWidgetKuri(entry: entry)
                 HStack(spacing: 6) {
-                    Image("kuri_\(kuri.key)")
-                        .resizable()
-                        .scaledToFit()
+                    kuriWidgetImage(key: kuri.key)
                         .frame(width: 44, height: 44)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(kuri.title)
