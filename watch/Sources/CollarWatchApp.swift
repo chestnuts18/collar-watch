@@ -254,14 +254,14 @@ struct StatusView: View {
 
                     VStack(spacing: 4) {
                         HStack(spacing: 4) {
-                            checkinButton("✨满血", tag: "energized")
-                            checkinButton("😐正常", tag: "normal")
+                            checkinButton("😸满血", tag: "energized")
+                            checkinButton("😺正常", tag: "normal")
                         }
                         HStack(spacing: 4) {
-                            checkinButton("😮‍💨累了", tag: "tired")
-                            checkinButton("🤕头疼", tag: "headache")
+                            checkinButton("😿累了", tag: "tired")
+                            checkinButton("🙀头疼", tag: "headache")
                         }
-                        checkinButton("🩸姨妈不适", tag: "period_pain")
+                        checkinButton("😾姨妈不适", tag: "period_pain")
                         if let fb = summaryClient.lastCheckinFeedback, !fb.isEmpty {
                             Text(fb)
                                 .font(.caption2)
@@ -296,7 +296,7 @@ struct StatusView: View {
                         Label("开始运动", systemImage: "figure.run")
                     }
                     .tint(.pink)
-                    .disabled(measurer.measuring || busy)
+                    .disabled(measurer.measuring)
 
                     Button(busy ? "上报中…" : "立即上报") {
                         busy = true
