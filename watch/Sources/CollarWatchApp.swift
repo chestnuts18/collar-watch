@@ -303,6 +303,7 @@ struct StatusView: View {
                         Task {
                             Scheduler.scheduleNext()
                             await Scheduler.runCycle(foreground: true, force: true)
+                            await WatchSummaryClient.shared.refresh(reloadWidget: true)
                             busy = false
                         }
                     }

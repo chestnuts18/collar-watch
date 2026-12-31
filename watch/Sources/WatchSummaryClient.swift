@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import WatchKit
+import WidgetKit
 
 struct WatchSummaryPayload: Codable {
     let ok: Bool?
@@ -27,6 +28,7 @@ final class WatchSummaryClient: ObservableObject {
     @Published var lastCheckinFeedback: String?
 
     private static let cacheKey = "watch.summary.cache.v1"
+    private var feedbackClearTask: Task<Void, Never>?
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: Self.cacheKey),
@@ -35,7 +37,7 @@ final class WatchSummaryClient: ObservableObject {
         }
     }
 
-    func refresh() async {
+    func refresh(reloadWidget: Bool = false) async {
         let original = Config.endpoint
         var result: (Data, URLResponse)?
         do {
@@ -54,6 +56,19 @@ final class WatchSummaryClient: ObservableObject {
         summary = decoded
         UserDefaults.standard.set(data, forKey: Self.cacheKey)
         EndpointSelector.shared.noteSuccess()
+        if reloadWidget {
+            WidgetCenter.shared.reloadTimelines(ofKind: "CollarComplication")
+        }
+    }
+
+    private func setTransientFeedback(_ msg: String) {
+        feedbackClearTask?.cancel()
+        lastCheckinFeedback = msg
+        feedbackClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.lastCheckinFeedback = nil
+        }
     }
 
     func sendCheckin(tag: String, note: String = "") async -> Bool {
@@ -74,11 +89,13 @@ final class WatchSummaryClient: ObservableObject {
         }
         if ok {
             WKInterfaceDevice.current().play(.success)
-            lastCheckinFeedback = "已记下"
-            await refresh()
+            let hm = Date().formatted(date: .omitted, time: .shortened)
+            setTransientFeedback("已记下 · \(hm)")
+            await refresh(reloadWidget: true)
+            WidgetCenter.shared.reloadTimelines(ofKind: "CollarComplication")
         } else {
             WKInterfaceDevice.current().play(.failure)
-            lastCheckinFeedback = "发送失败"
+            setTransientFeedback("发送失败")
         }
         return ok
     }
