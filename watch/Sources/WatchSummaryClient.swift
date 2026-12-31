@@ -16,6 +16,10 @@ struct WatchSummaryPayload: Codable {
     let prescription_mode: String?
     let prescription_short: String?
     let checkin_tag: String?
+    let stress: Int?
+    let stress_level: String?
+    let mood_tag: String?
+    let quadrant: String?
     let updated_at: Double?
 }
 
@@ -91,6 +95,9 @@ final class WatchSummaryClient: ObservableObject {
             WKInterfaceDevice.current().play(.success)
             let hm = Date().formatted(date: .omitted, time: .shortened)
             setTransientFeedback("已记下 · \(hm)")
+            if ["happy", "miss_you", "irritable", "angry", "aggrieved", "calm"].contains(tag) {
+                Task { await HealthCollector.shared.saveStateOfMind(tag: tag) }
+            }
             await refresh(reloadWidget: true)
             WidgetCenter.shared.reloadTimelines(ofKind: "CollarComplication")
         } else {

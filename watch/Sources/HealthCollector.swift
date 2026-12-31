@@ -52,7 +52,13 @@ final class HealthCollector {
         return t
     }
 
-    var readTypes: Set<HKObjectType> { Set(deliverySampleTypes.map { $0 as HKObjectType }) }
+    var readTypes: Set<HKObjectType> {
+        var set = Set(deliverySampleTypes.map { $0 as HKObjectType })
+        if #available(watchOS 11.0, *) {
+            set.insert(HKObjectType.stateOfMindType())
+        }
+        return set
+    }
 
     var shareTypes: Set<HKSampleType> {
         var share: Set<HKSampleType> = [HKObjectType.workoutType()]
@@ -65,6 +71,9 @@ final class HealthCollector {
             if let t = HKObjectType.quantityType(forIdentifier: id) {
                 share.insert(t)
             }
+        }
+        if #available(watchOS 11.0, *) {
+            share.insert(HKObjectType.stateOfMindType())
         }
         return share
     }
@@ -82,6 +91,36 @@ final class HealthCollector {
             return false
         }
         return reqStatus == .unnecessary
+    }
+
+    func saveStateOfMind(tag: String) async {
+        guard #available(watchOS 11.0, *) else { return }
+        let spec: (Double, [HKStateOfMind.Label])?
+        switch tag {
+        case "happy":
+            spec = (0.85, [.happy])
+        case "miss_you":
+            spec = (0.45, [.passionate])
+        case "irritable":
+            spec = (-0.65, [.annoyed, .frustrated])
+        case "angry":
+            spec = (-0.80, [.angry])
+        case "aggrieved":
+            spec = (-0.75, [.sad, .discouraged])
+        case "calm":
+            spec = (0.35, [.calm, .peaceful])
+        default:
+            spec = nil
+        }
+        guard let (valence, labels) = spec else { return }
+        let sample = HKStateOfMind(
+            date: Date(),
+            kind: .momentaryEmotion,
+            valence: valence,
+            labels: labels,
+            associations: []
+        )
+        try? await store.save(sample)
     }
 
     /// 快速查询最新 1 条心率样本，供后台投递判断当前是否处于高心率运动态

@@ -107,6 +107,13 @@ struct StatusView: View {
         return .red
     }
 
+    private func stressTint(_ score: Int) -> Color {
+        if score <= 25 { return .green }
+        if score <= 50 { return .mint }
+        if score <= 75 { return .orange }
+        return .red
+    }
+
     @ViewBuilder
     private func checkinButton(_ title: String, tag: String) -> some View {
         let isSelected = summaryClient.summary?.checkin_tag == tag
@@ -114,6 +121,15 @@ struct StatusView: View {
             Task { await summaryClient.sendCheckin(tag: tag) }
         }
         .tint(isSelected ? Color.blue : nil)
+    }
+
+    @ViewBuilder
+    private func moodButton(_ title: String, tag: String) -> some View {
+        let isSelected = summaryClient.summary?.mood_tag == tag
+        Button(title) {
+            Task { await summaryClient.sendCheckin(tag: tag) }
+        }
+        .tint(isSelected ? Color.pink : nil)
     }
 
     private var notifLabel: String {
@@ -135,215 +151,280 @@ struct StatusView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 6) {
-                if liveWorkout.isActive {
-                    HStack(spacing: 4) {
-                        Image(systemName: liveWorkout.currentPreset.icon)
-                            .foregroundStyle(.pink)
-                        Text(liveWorkout.currentPreset.title)
-                            .font(.footnote.weight(.semibold))
-                        Spacer()
-                        Text(formatElapsed(liveWorkout.elapsedSeconds))
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack(alignment: .firstTextBaseline, spacing: 3) {
-                        Image(systemName: "heart.fill")
-                            .foregroundStyle(.pink)
-                            .symbolEffect(.pulse, isActive: !liveWorkout.isPaused)
-                        Text(liveWorkout.currentHeartRate > 0
-                             ? "\(Int(liveWorkout.currentHeartRate))"
-                             : "…")
-                            .font(.system(size: 30, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                        if liveWorkout.currentHeartRate > 0 {
-                            Text("bpm")
-                                .font(.caption2)
+        Group {
+            if liveWorkout.isActive {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            Image(systemName: liveWorkout.currentPreset.icon)
+                                .foregroundStyle(.pink)
+                            Text(liveWorkout.currentPreset.title)
+                                .font(.footnote.weight(.semibold))
+                            Spacer()
+                            Text(formatElapsed(liveWorkout.elapsedSeconds))
+                                .font(.footnote.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
-                    }
-                    .padding(.vertical, 2)
 
-                    Text("\(Int(liveWorkout.activeEnergyKcal)) 千卡"
-                         + (liveWorkout.isPaused ? " · 已暂停" : ""))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    if liveWorkout.ending {
-                        Text("正在保存收尾…")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else if let err = liveWorkout.syncError {
-                        Text(err)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    } else if let syncAt = liveWorkout.lastSyncAt {
-                        Text("已直播 \(syncAt.formatted(date: .omitted, time: .shortened))")
-                            .font(.caption2)
-                            .foregroundStyle(.green)
-                    }
-
-                    HStack(spacing: 6) {
-                        Button(liveWorkout.isPaused ? "继续" : "暂停") {
-                            liveWorkout.togglePause()
-                        }
-                        .disabled(liveWorkout.ending)
-
-                        Button("结束") {
-                            showEndConfirm = true
-                        }
-                        .tint(.red)
-                        .disabled(liveWorkout.ending)
-                    }
-                    .font(.footnote)
-                } else {
-                    HStack(spacing: 4) {
-                        Image(systemName: "heart.circle.fill").foregroundStyle(.pink)
-                        Text("徐聿").font(.footnote.weight(.semibold))
-                    }
-
-                    // 服务端下过测量指令时自动进入,佩戴者零操作
-                    if measurer.measuring {
-                        VStack(spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 3) {
                             Image(systemName: "heart.fill")
                                 .foregroundStyle(.pink)
-                                .symbolEffect(.pulse)
-                            Text(measurer.currentHeartRate > 0
-                                 ? "\(Int(measurer.currentHeartRate)) bpm" : "…")
-                                .font(.title3.weight(.semibold))
-                            Text("测量中 · 还剩 \(measurer.secondsLeft)s")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 2)
-                    }
-
-                    if let s = summaryClient.summary, let bat = s.battery {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 5) {
-                                Image(systemName: "bolt.fill")
-                                    .foregroundStyle(batteryTint(bat))
-                                Text("电量 \(bat)")
-                                    .font(.headline.weight(.bold))
-                                    .foregroundStyle(batteryTint(bat))
-                                if let lvl = s.level_short, !lvl.isEmpty {
-                                    Text(lvl)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if s.vitals_status == "alert" {
-                                    Text("⚠️\(s.vitals_outliers ?? 2)")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(.red)
-                                }
-                            }
-                            if let rx = s.prescription_short, !rx.isEmpty {
-                                Text(rx)
+                                .symbolEffect(.pulse, isActive: !liveWorkout.isPaused)
+                            Text(liveWorkout.currentHeartRate > 0
+                                 ? "\(Int(liveWorkout.currentHeartRate))"
+                                 : "…")
+                                .font(.system(size: 30, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                            if liveWorkout.currentHeartRate > 0 {
+                                Text("bpm")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(7)
-                        .background(Color.secondary.opacity(0.16))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
+                        .padding(.vertical, 2)
 
-                    VStack(spacing: 4) {
-                        HStack(spacing: 4) {
-                            checkinButton("😸满血", tag: "energized")
-                            checkinButton("😺正常", tag: "normal")
-                        }
-                        HStack(spacing: 4) {
-                            checkinButton("😿累了", tag: "tired")
-                            checkinButton("🙀头疼", tag: "headache")
-                        }
-                        checkinButton("😾姨妈不适", tag: "period_pain")
-                        if let fb = summaryClient.lastCheckinFeedback, !fb.isEmpty {
-                            Text(fb)
+                        Text("\(Int(liveWorkout.activeEnergyKcal)) 千卡"
+                             + (liveWorkout.isPaused ? " · 已暂停" : ""))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        if liveWorkout.ending {
+                            Text("正在保存收尾…")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                        } else if let err = liveWorkout.syncError {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        } else if let syncAt = liveWorkout.lastSyncAt {
+                            Text("已直播 \(syncAt.formatted(date: .omitted, time: .shortened))")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
                         }
-                    }
-                    .font(.caption2)
-                    .buttonStyle(.bordered)
-                    .disabled(summaryClient.checkinBusy)
 
-                    Group {
-                        if let at = status.lastSuccess {
-                            Text("上次 \(at.formatted(date: .omitted, time: .shortened)) · \(status.lastBatchSize) 条")
-                        } else {
-                            Text("还没有成功上报过")
-                        }
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-
-                    if let wake = status.lastBackgroundWake {
-                        Text("自动醒来 \(wake.formatted(date: .omitted, time: .shortened))")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                    if let f = status.lastFailure {
-                        Text(f).font(.caption2).foregroundStyle(.red)
-                    }
-
-                    Button {
-                        showWorkoutPicker = true
-                    } label: {
-                        Label("开始运动", systemImage: "figure.run")
-                    }
-                    .tint(.pink)
-                    .disabled(measurer.measuring)
-
-                    Button(busy ? "上报中…" : "立即上报") {
-                        busy = true
-                        Task {
-                            Scheduler.scheduleNext()
-                            await Scheduler.runCycle(foreground: true, force: true)
-                            await WatchSummaryClient.shared.refresh(reloadWidget: true)
-                            busy = false
-                        }
-                    }
-                    .disabled(busy)
-
-                    if !status.authorized {
-                        Button("健康数据授权") {
-                            Task {
-                                do {
-                                    try await HealthCollector.shared.requestAuthorization()
-                                    status.setHealthAuthorized(true)
-                                } catch {
-                                    status.note(failure: -1, message: error.localizedDescription)
-                                }
+                        HStack(spacing: 6) {
+                            Button(liveWorkout.isPaused ? "继续" : "暂停") {
+                                liveWorkout.togglePause()
                             }
-                        }
-                        .font(.footnote)
-                    }
+                            .disabled(liveWorkout.ending)
 
-                    // 通知授权(2026-08-21 排查):启动流程里的授权请求从未弹过框,
-                    // 改成用户主动点按请求;系统仍不弹就退 provisional 免弹授权
-                    if status.notifAuthorized != true {
-                        Button(notifLabel) {
-                            Task {
-                                let center = UNUserNotificationCenter.current()
-                                _ = try? await center.requestAuthorization(options: [.alert, .sound])
-                                var s = await center.notificationSettings()
-                                WatchLog.log("notif auth status=\(s.authorizationStatus.rawValue)")
-                                if s.authorizationStatus == .notDetermined {
-                                    _ = try? await center.requestAuthorization(options: [.provisional])
-                                    s = await center.notificationSettings()
-                                    WatchLog.log("notif provisional status=\(s.authorizationStatus.rawValue)")
-                                }
-                                status.notifAuthorized = (s.authorizationStatus == .authorized
-                                                          || s.authorizationStatus == .provisional)
+                            Button("结束") {
+                                showEndConfirm = true
                             }
+                            .tint(.red)
+                            .disabled(liveWorkout.ending)
                         }
                         .font(.footnote)
                     }
                 }
+            } else {
+                TabView {
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "heart.circle.fill").foregroundStyle(.pink)
+                                Text("徐聿").font(.footnote.weight(.semibold))
+                            }
+
+                            // 服务端下过测量指令时自动进入,佩戴者零操作
+                            if measurer.measuring {
+                                VStack(spacing: 2) {
+                                    Image(systemName: "heart.fill")
+                                        .foregroundStyle(.pink)
+                                        .symbolEffect(.pulse)
+                                    Text(measurer.currentHeartRate > 0
+                                         ? "\(Int(measurer.currentHeartRate)) bpm" : "…")
+                                        .font(.title3.weight(.semibold))
+                                    Text("测量中 · 还剩 \(measurer.secondsLeft)s")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }
+                                .padding(.vertical, 2)
+                            }
+
+                            if let s = summaryClient.summary, (s.battery != nil || s.stress != nil) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        if let bat = s.battery {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "bolt.fill")
+                                                    .foregroundStyle(batteryTint(bat))
+                                                Text("电量 \(bat)")
+                                                    .font(.subheadline.weight(.bold))
+                                                    .foregroundStyle(batteryTint(bat))
+                                            }
+                                        }
+                                        Spacer()
+                                        if let st = s.stress {
+                                            HStack(spacing: 3) {
+                                                Image(systemName: "flame.fill")
+                                                    .foregroundStyle(stressTint(st))
+                                                Text("压力 \(st)")
+                                                    .font(.subheadline.weight(.bold))
+                                                    .foregroundStyle(stressTint(st))
+                                            }
+                                        }
+                                        if s.vitals_status == "alert" {
+                                            Text("⚠️\(s.vitals_outliers ?? 2)")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.red)
+                                        }
+                                    }
+                                    HStack(spacing: 6) {
+                                        if let lvl = s.level_short, !lvl.isEmpty {
+                                            Text(lvl)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if let stLvl = s.stress_level, !stLvl.isEmpty {
+                                            Text("· \(stLvl)")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    if let rx = s.prescription_short, !rx.isEmpty {
+                                        Text(rx)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(7)
+                                .background(Color.secondary.opacity(0.16))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+
+                            VStack(spacing: 4) {
+                                HStack(spacing: 4) {
+                                    checkinButton("😸满血", tag: "energized")
+                                    checkinButton("😺正常", tag: "normal")
+                                }
+                                HStack(spacing: 4) {
+                                    checkinButton("😿累了", tag: "tired")
+                                    checkinButton("🙀头疼", tag: "headache")
+                                }
+                                checkinButton("😾姨妈不适", tag: "period_pain")
+                                if let fb = summaryClient.lastCheckinFeedback, !fb.isEmpty {
+                                    Text(fb)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.bordered)
+                            .disabled(summaryClient.checkinBusy)
+
+                            Text("左划记心情 / 运动 →")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles").foregroundStyle(.pink)
+                                Text("此刻心情").font(.footnote.weight(.semibold))
+                            }
+
+                            VStack(spacing: 4) {
+                                HStack(spacing: 4) {
+                                    moodButton("😻开心", tag: "happy")
+                                    moodButton("😽想你", tag: "miss_you")
+                                }
+                                HStack(spacing: 4) {
+                                    moodButton("🙀烦躁", tag: "irritable")
+                                    moodButton("😾生气", tag: "angry")
+                                }
+                                HStack(spacing: 4) {
+                                    moodButton("😿委屈", tag: "aggrieved")
+                                    moodButton("🐱平静", tag: "calm")
+                                }
+                                if let fb = summaryClient.lastCheckinFeedback, !fb.isEmpty {
+                                    Text(fb)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.bordered)
+                            .disabled(summaryClient.checkinBusy)
+
+                            Group {
+                                if let at = status.lastSuccess {
+                                    Text("上次 \(at.formatted(date: .omitted, time: .shortened)) · \(status.lastBatchSize) 条")
+                                } else {
+                                    Text("还没有成功上报过")
+                                }
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+
+                            if let wake = status.lastBackgroundWake {
+                                Text("自动醒来 \(wake.formatted(date: .omitted, time: .shortened))")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            if let f = status.lastFailure {
+                                Text(f).font(.caption2).foregroundStyle(.red)
+                            }
+
+                            Button {
+                                showWorkoutPicker = true
+                            } label: {
+                                Label("开始运动", systemImage: "figure.run")
+                            }
+                            .tint(.pink)
+                            .disabled(measurer.measuring)
+
+                            Button(busy ? "上报中…" : "立即上报") {
+                                busy = true
+                                Task {
+                                    Scheduler.scheduleNext()
+                                    await Scheduler.runCycle(foreground: true, force: true)
+                                    await WatchSummaryClient.shared.refresh(reloadWidget: true)
+                                    busy = false
+                                }
+                            }
+                            .disabled(busy)
+
+                            if !status.authorized {
+                                Button("健康数据授权") {
+                                    Task {
+                                        do {
+                                            try await HealthCollector.shared.requestAuthorization()
+                                            status.setHealthAuthorized(true)
+                                        } catch {
+                                            status.note(failure: -1, message: error.localizedDescription)
+                                        }
+                                    }
+                                }
+                                .font(.footnote)
+                            }
+
+                            // 通知授权(2026-08-21 排查):启动流程里的授权请求从未弹过框,
+                            // 改成用户主动点按请求;系统仍不弹就退 provisional 免弹授权
+                            if status.notifAuthorized != true {
+                                Button(notifLabel) {
+                                    Task {
+                                        let center = UNUserNotificationCenter.current()
+                                        _ = try? await center.requestAuthorization(options: [.alert, .sound])
+                                        var s = await center.notificationSettings()
+                                        WatchLog.log("notif auth status=\(s.authorizationStatus.rawValue)")
+                                        if s.authorizationStatus == .notDetermined {
+                                            _ = try? await center.requestAuthorization(options: [.provisional])
+                                            s = await center.notificationSettings()
+                                            WatchLog.log("notif provisional status=\(s.authorizationStatus.rawValue)")
+                                        }
+                                        status.notifAuthorized = (s.authorizationStatus == .authorized
+                                                                  || s.authorizationStatus == .provisional)
+                                    }
+                                }
+                                .font(.footnote)
+                            }
+                        }
+                    }
+                }
+                .tabViewStyle(.page)
             }
         }
         .sheet(isPresented: $showWorkoutPicker) {
