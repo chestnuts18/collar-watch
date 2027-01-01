@@ -659,18 +659,21 @@ struct StatusView: View {
                                 Label("开始运动", systemImage: "figure.run")
                             }
                             .tint(.pink)
-                            .disabled(measurer.measuring)
 
                             Button {
-                                measurer.startManual(duration: 30)
+                                if measurer.measuring {
+                                    Task { await measurer.cancel() }
+                                } else {
+                                    measurer.startManual(duration: 30)
+                                }
                             } label: {
                                 Label(
-                                    measurer.measuring ? "测量中 \(measurer.secondsLeft)s" : "测一次心跳",
-                                    systemImage: "waveform.path.ecg"
+                                    measurer.measuring ? "停止测量 · \(measurer.secondsLeft)s" : "测一次心跳",
+                                    systemImage: measurer.measuring ? "stop.circle.fill" : "waveform.path.ecg"
                                 )
                             }
                             .tint(.red)
-                            .disabled(measurer.measuring || liveWorkout.isActive)
+                            .disabled(liveWorkout.isActive)
 
                             Button {
                                 showBreathing = true
@@ -768,7 +771,14 @@ struct StatusView: View {
                 List(LiveWorkoutManager.WorkoutPreset.allCases) { preset in
                     Button {
                         showWorkoutPicker = false
-                        liveWorkout.start(preset: preset)
+                        Task {
+                            if WorkoutMeasurer.shared.measuring {
+                                await WorkoutMeasurer.shared.cancel()
+                            }
+                            await MainActor.run {
+                                liveWorkout.start(preset: preset)
+                            }
+                        }
                     } label: {
                         Label(preset.title, systemImage: preset.icon)
                     }

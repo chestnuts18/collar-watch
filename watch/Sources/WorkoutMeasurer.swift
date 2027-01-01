@@ -22,6 +22,31 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
     private var commandID = ""
     private var duration = 30
     private var summaryClearTask: Task<Void, Never>?
+    private var countdownTask: Task<Void, Never>?
+    private let stateLock = NSLock()
+    private var isEnding = false
+
+    private func tryBeginEnding() -> (Bool, HKWorkoutSession?, HKLiveWorkoutBuilder?) {
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard !isEnding else { return (false, nil, nil) }
+        isEnding = true
+        let s = session
+        let b = builder
+        session = nil
+        builder = nil
+        return (true, s, b)
+    }
+
+    private func finishEnding() {
+        stateLock.lock(); defer { stateLock.unlock() }
+        isEnding = false
+    }
+
+    private func prepareStart() -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard !isEnding else { return false }
+        return true
+    }
 
     func startManual(duration: Int = 30) {
         let manualID = "manual_\(Int(Date().timeIntervalSince1970))"
@@ -29,7 +54,9 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
     }
 
     func start(commandID: String, duration: Int = 30) {
-        guard !measuring else { return }
+        guard !measuring, prepareStart() else { return }
+        countdownTask?.cancel()
+        countdownTask = nil
         self.commandID = commandID
         self.duration = max(10, min(duration, 300))   // 服务端下发,10-300s 夹紧
         readings = []
@@ -53,21 +80,46 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
             }
             s.startActivity(with: Date())
             b.beginCollection(withStart: Date()) { _, _ in }
-            Task { await self.countdownAndFinish() }
+            countdownTask = Task { await self.countdownAndFinish() }
         } catch {
             Status.shared.note(failure: -1, message: "workout: \(error.localizedDescription)")
         }
     }
 
+    func cancel() async {
+        countdownTask?.cancel()
+        countdownTask = nil
+        let (entered, s, b) = tryBeginEnding()
+        await MainActor.run {
+            self.measuring = false
+            self.currentHeartRate = 0
+            self.secondsLeft = 0
+        }
+        guard entered else { return }
+        s?.end()
+        if let b {
+            await endCollectionDiscard(b, timeout: 3)
+        }
+        finishEnding()
+        await MainActor.run {
+            WKInterfaceDevice.current().play(.stop)
+        }
+        WatchLog.log("measure cancelled")
+    }
+
     private func countdownAndFinish() async {
         for i in stride(from: duration, to: 0, by: -1) {
+            guard !Task.isCancelled else { return }
             await MainActor.run { self.secondsLeft = i }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
+        guard !Task.isCancelled else { return }
         await finish()
     }
 
     private func finish() async {
+        let (entered, s, b) = tryBeginEnding()
+        guard entered else { return }
         // 倒计时归零即视为测量完成:先收起 UI 并放下 measuring 旗,
         // 之后 session 收尾期的杂音会被 didFailWithError 的门挡掉,不上脸
         await MainActor.run {
@@ -120,16 +172,17 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
         } else {
             await CommandFetcher.postResult(commandID: commandID, result: result)
         }
-        WKInterfaceDevice.current().play(.success)   // 轻震 = 结果已回传
-        session?.end()
-        if let b = builder {
+        await MainActor.run {
+            WKInterfaceDevice.current().play(.success)   // 轻震 = 结果已回传
+        }
+        s?.end()
+        if let b {
             await endCollectionDiscard(b)
         }
+        finishEnding()
         // workout 期间写入 HealthKit 的心率样本交给增量上报
         // (background URLSession 系统保送,app 挂起也送得完),绕过冷却立刻送回
         await Scheduler.runCycle(foreground: false, force: true)
-        session = nil
-        builder = nil
     }
 
     // endCollection 收尾带超时兜底(2026-09-02):回调丢失(进程挂起/系统终结
