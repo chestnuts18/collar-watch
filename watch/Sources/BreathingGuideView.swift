@@ -100,13 +100,15 @@ struct BreathingGuideView: View {
                     withAnimation(.easeInOut(duration: 4.0)) {
                         circleScale = 1.0
                     }
+                    WKInterfaceDevice.current().play(.directionUp)
                 }
-                WKInterfaceDevice.current().play(.directionUp)
                 for sec in stride(from: 4, through: 1, by: -1) {
                     guard !Task.isCancelled else { return }
-                    await MainActor.run { secondsLeft = sec }
-                    if sec == 2 {
-                        WKInterfaceDevice.current().play(.directionUp)
+                    await MainActor.run {
+                        secondsLeft = sec
+                        if sec == 2 {
+                            WKInterfaceDevice.current().play(.directionUp)
+                        }
                     }
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
@@ -115,8 +117,8 @@ struct BreathingGuideView: View {
                 await MainActor.run {
                     phase = .hold
                     secondsLeft = 2
+                    WKInterfaceDevice.current().play(.click)
                 }
-                WKInterfaceDevice.current().play(.click)
                 for sec in stride(from: 2, through: 1, by: -1) {
                     guard !Task.isCancelled else { return }
                     await MainActor.run { secondsLeft = sec }
@@ -130,13 +132,15 @@ struct BreathingGuideView: View {
                     withAnimation(.easeInOut(duration: 6.0)) {
                         circleScale = 0.52
                     }
+                    WKInterfaceDevice.current().play(.directionDown)
                 }
-                WKInterfaceDevice.current().play(.directionDown)
                 for sec in stride(from: 6, through: 1, by: -1) {
                     guard !Task.isCancelled else { return }
-                    await MainActor.run { secondsLeft = sec }
-                    if sec == 3 {
-                        WKInterfaceDevice.current().play(.directionDown)
+                    await MainActor.run {
+                        secondsLeft = sec
+                        if sec == 3 {
+                            WKInterfaceDevice.current().play(.directionDown)
+                        }
                     }
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 }
@@ -145,8 +149,8 @@ struct BreathingGuideView: View {
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 phase = .done
+                WKInterfaceDevice.current().play(.success)
             }
-            WKInterfaceDevice.current().play(.success)
             await WatchSummaryClient.shared.refresh(reloadWidget: true)
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard !Task.isCancelled else { return }

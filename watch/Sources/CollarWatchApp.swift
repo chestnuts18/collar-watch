@@ -406,7 +406,7 @@ struct StatusView: View {
                             if !metricsLine.isEmpty {
                                 Text(metricsLine)
                                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.secondary.opacity(0.9))
+                                    .foregroundStyle(Color.secondary.opacity(0.9))
                                     .lineLimit(1)
                             }
 

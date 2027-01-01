@@ -1,7 +1,7 @@
 import WidgetKit
 import SwiftUI
 
-struct WidgetSummarySnapshot: Codable {
+struct WidgetSummarySnapshot: Codable, Sendable {
     let battery: Int?
     let level_short: String?
     let vitals_status: String?
@@ -107,10 +107,16 @@ struct CollarProvider: TimelineProvider {
         return entry(from: snap)
     }
 
+    private struct EndpointFetchHit: Sendable {
+        let idx: Int
+        let data: Data
+        let snap: WidgetSummarySnapshot
+    }
+
     private static func fetchOne(
         idx: Int,
         token: String
-    ) async -> (idx: Int, data: Data, snap: WidgetSummarySnapshot)? {
+    ) async -> EndpointFetchHit? {
         guard idx >= 0 && idx < endpoints.count else { return nil }
         let spec = endpoints[idx]
         guard let url = URL(string: spec.url) else { return nil }
@@ -127,7 +133,7 @@ struct CollarProvider: TimelineProvider {
               let snap = try? JSONDecoder().decode(WidgetSummarySnapshot.self, from: data) else {
             return nil
         }
-        return (idx, data, snap)
+        return EndpointFetchHit(idx: idx, data: data, snap: snap)
     }
 
     private func fetchOrCachedEntry() async -> CollarEntry {
@@ -144,9 +150,7 @@ struct CollarProvider: TimelineProvider {
 
             // 其余端点并行竞速，谁先 200 OK 立刻采纳并记住新路线
             let restIndices = (0..<Self.endpoints.count).filter { $0 != safeIdx }
-            let winner = await withTaskGroup(
-                of: (idx: Int, data: Data, snap: WidgetSummarySnapshot)?.self
-            ) { group in
+            let winner: EndpointFetchHit? = await withTaskGroup(of: EndpointFetchHit?.self) { group in
                 for idx in restIndices {
                     group.addTask {
                         await Self.fetchOne(idx: idx, token: token)

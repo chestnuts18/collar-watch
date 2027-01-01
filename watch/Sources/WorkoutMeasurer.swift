@@ -99,7 +99,7 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
                 await MainActor.run {
                     self.summaryClearTask?.cancel()
                     self.lastManualSummary = msg
-                    self.summaryClearTask = Task { [weak self] in
+                    self.summaryClearTask = Task { @MainActor [weak self] in
                         try? await Task.sleep(nanoseconds: 8_000_000_000)
                         guard !Task.isCancelled else { return }
                         self?.lastManualSummary = nil
