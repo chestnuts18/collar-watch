@@ -172,6 +172,26 @@ final class HealthCollector {
                     return (name, out, newAnchor)
                 }
             }
+            if #available(watchOS 11.0, *) {
+                let somType = HKObjectType.stateOfMindType()
+                group.addTask {
+                    guard let (rows, newAnchor) = try? await self.queryAnchored(type: somType) else {
+                        return ("state_of_mind", [], nil)
+                    }
+                    var out: [Sample] = []
+                    for s in rows {
+                        guard let som = s as? HKStateOfMind else { continue }
+                        let val = (som.valence * 1000.0).rounded() / 1000.0
+                        let extra: [String: Any] = [
+                            "kind": som.kind == .dailyMood ? "daily" : "momentary",
+                            "labels": som.labels.map { String(describing: $0) },
+                            "associations": som.associations.map { String(describing: $0) },
+                        ]
+                        out.append(Sample(type: "state_of_mind", value: val, unit: "valence", at: som.endDate, extra: extra))
+                    }
+                    return ("state_of_mind", out, newAnchor)
+                }
+            }
             for await r in group {
                 guard let r else { continue }
                 samples.append(contentsOf: r.1)
@@ -220,6 +240,9 @@ final class HealthCollector {
     }
 
     private func shortName(for type: HKSampleType) -> String {
+        if #available(watchOS 11.0, *), type == HKObjectType.stateOfMindType() {
+            return "state_of_mind"
+        }
         for (id, name, _, _) in quantityTypes
         where HKObjectType.quantityType(forIdentifier: id) == type { return name }
         return type.identifier

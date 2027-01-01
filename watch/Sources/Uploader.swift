@@ -1,5 +1,6 @@
 import Foundation
 import WatchKit
+import WidgetKit
 
 // 上报器。watchOS 后台任务的 CPU 窗口只有几秒,上传必须交给系统的
 // background URLSession:任务发起后 app 即可挂起,传输完成时系统用
@@ -59,6 +60,7 @@ final class Uploader: NSObject, URLSessionDataDelegate {
         if samples.isEmpty {
             // 空批照常提交游标；若手表正在充电/刚充满，发一条轻量电量心跳
             HealthCollector.commit(anchors: pendingAnchors)
+            Status.shared.noteUpToDate(Date())
             guard shouldSendBatteryHeartbeat(battery: Double(battery), state: bState) else {
                 return
             }
@@ -130,6 +132,7 @@ final class Uploader: NSObject, URLSessionDataDelegate {
             Status.shared.note(success: Date())
             WatchLog.log("upload ok code=\(code)")
             EndpointSelector.shared.noteSuccess()
+            WidgetCenter.shared.reloadTimelines(ofKind: "CollarComplication")
         } else {
             Status.shared.note(failure: code, message: error?.localizedDescription)
             WatchLog.log("upload fail code=\(code) err=\(error?.localizedDescription ?? "none")")

@@ -1,6 +1,8 @@
 import Foundation
 import HealthKit
+import SwiftUI
 import WatchKit
+import WidgetKit
 
 // 实时运动陪练模式（2026-12-24 新增）：
 // 由「徐聿健康」自己主持 HKWorkoutSession + HKLiveWorkoutBuilder，
@@ -99,6 +101,23 @@ final class LiveWorkoutManager: NSObject, ObservableObject,
     private var tickerTask: Task<Void, Never>?
     private var streamTask: Task<Void, Never>?
 
+    var heartRateZone: (label: String, color: Color, progress: Double) {
+        let hr = currentHeartRate
+        if hr <= 0 {
+            return ("心率准备中", .secondary, 0.08)
+        }
+        if hr < 110 {
+            return ("热身", .blue, max(0.15, min(0.35, (hr - 60) / 50 * 0.25 + 0.1)))
+        }
+        if hr < 135 {
+            return ("燃脂", .green, 0.35 + (hr - 110) / 25 * 0.25)
+        }
+        if hr < 155 {
+            return ("有氧", .orange, 0.60 + (hr - 135) / 20 * 0.22)
+        }
+        return ("冲刺", .red, min(1.0, 0.82 + (hr - 155) / 30 * 0.18))
+    }
+
     var activeSnapshot: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         return _activeFlag
@@ -169,6 +188,7 @@ final class LiveWorkoutManager: NSObject, ObservableObject,
             Task {
                 _ = await self.postAction("start", preset: preset)
             }
+            WidgetCenter.shared.reloadTimelines(ofKind: "CollarComplication")
         } catch {
             stateLock.lock()
             _activeFlag = false
@@ -252,6 +272,7 @@ final class LiveWorkoutManager: NSObject, ObservableObject,
         }
 
         WatchLog.log("live workout ended save=\(save)")
+        WidgetCenter.shared.reloadTimelines(ofKind: "CollarComplication")
         // 结束后立刻补传一轮健康库增量样本
         await Scheduler.runCycle(foreground: false, force: true)
     }

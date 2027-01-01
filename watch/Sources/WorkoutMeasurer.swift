@@ -14,12 +14,19 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
     @Published var measuring = false
     @Published var currentHeartRate: Double = 0
     @Published var secondsLeft: Int = 0
+    @Published var lastManualSummary: String?
 
     private var session: HKWorkoutSession?
     private var builder: HKLiveWorkoutBuilder?
     private var readings: [Double] = []
     private var commandID = ""
     private var duration = 30
+    private var summaryClearTask: Task<Void, Never>?
+
+    func startManual(duration: Int = 30) {
+        let manualID = "manual_\(Int(Date().timeIntervalSince1970))"
+        start(commandID: manualID, duration: duration)
+    }
 
     func start(commandID: String, duration: Int = 30) {
         guard !measuring else { return }
@@ -67,22 +74,52 @@ final class WorkoutMeasurer: NSObject, ObservableObject,
             self.measuring = false
             self.currentHeartRate = 0
         }
-        // 本地记账在最前:这条指令已执行,重进 app 也绝不重测
-        CommandFetcher.markCompleted(commandID)
+        let isManual = commandID.hasPrefix("manual_")
+        if !isManual {
+            // 本地记账在最前:这条指令已执行,重进 app 也绝不重测
+            CommandFetcher.markCompleted(commandID)
+        }
         // 回执趁 workout session 还活着(后台执行权在手)先发——
         // session 一关 app 立刻可能被系统挂起,回执会冻在半路
         let result: [String: Any]
         if readings.isEmpty {
             result = ["sample_count": 0]
         } else {
+            let avg = (readings.reduce(0, +) / Double(readings.count))
+            let mn = readings.min()!
+            let mx = readings.max()!
             result = [
-                "heart_rate_average": (readings.reduce(0, +) / Double(readings.count)).rounded(),
-                "heart_rate_minimum": readings.min()!.rounded(),
-                "heart_rate_maximum": readings.max()!.rounded(),
+                "heart_rate_average": avg.rounded(),
+                "heart_rate_minimum": mn.rounded(),
+                "heart_rate_maximum": mx.rounded(),
                 "sample_count": readings.count,
             ]
+            if isManual {
+                let msg = "刚测完 · 均 \(Int(avg.rounded())) bpm"
+                await MainActor.run {
+                    self.summaryClearTask?.cancel()
+                    self.lastManualSummary = msg
+                    self.summaryClearTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 8_000_000_000)
+                        guard !Task.isCancelled else { return }
+                        self?.lastManualSummary = nil
+                    }
+                }
+            }
         }
-        await CommandFetcher.postResult(commandID: commandID, result: result)
+        if isManual {
+            if !readings.isEmpty {
+                let avg = readings.reduce(0, +) / Double(readings.count)
+                await WatchSummaryClient.shared.reportManualMeasure(
+                    avg: avg,
+                    min: readings.min() ?? avg,
+                    max: readings.max() ?? avg,
+                    count: readings.count
+                )
+            }
+        } else {
+            await CommandFetcher.postResult(commandID: commandID, result: result)
+        }
         WKInterfaceDevice.current().play(.success)   // 轻震 = 结果已回传
         session?.end()
         if let b = builder {

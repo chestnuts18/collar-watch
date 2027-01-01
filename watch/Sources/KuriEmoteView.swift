@@ -8,6 +8,25 @@ struct KuriEmoteState {
     let bgGlowColor: Color
 }
 
+func colorPairFromTintName(_ name: String?) -> (tint: Color, glow: Color) {
+    switch (name ?? "").lowercased() {
+    case "red":
+        return (.red, .red)
+    case "orange":
+        return (.orange, .orange)
+    case "yellow":
+        return (.yellow, .orange)
+    case "green":
+        return (.green, .green)
+    case "indigo":
+        return (.indigo, .indigo)
+    case "pink":
+        return (.pink, .pink)
+    default:
+        return (.mint, .mint)
+    }
+}
+
 func resolveKuriEmote(summary: WatchSummaryPayload?) -> KuriEmoteState {
     guard let s = summary else {
         return KuriEmoteState(
@@ -15,6 +34,17 @@ func resolveKuriEmote(summary: WatchSummaryPayload?) -> KuriEmoteState {
             title: "等待同步",
             tintColor: .mint,
             bgGlowColor: .cyan
+        )
+    }
+
+    if let key = s.kuri_key, !key.isEmpty,
+       let title = s.kuri_title, !title.isEmpty {
+        let pair = colorPairFromTintName(s.kuri_tint)
+        return KuriEmoteState(
+            key: key,
+            title: title,
+            tintColor: pair.tint,
+            bgGlowColor: pair.glow
         )
     }
 
@@ -38,6 +68,8 @@ func resolveKuriEmote(summary: WatchSummaryPayload?) -> KuriEmoteState {
         return KuriEmoteState(key: "miss_you", title: "想老公啦", tintColor: .pink, bgGlowColor: .pink)
     case "happy":
         return KuriEmoteState(key: "happy", title: "开心雀跃", tintColor: .yellow, bgGlowColor: .orange)
+    case "calm":
+        return KuriEmoteState(key: "relaxed", title: "松弛惬意", tintColor: .green, bgGlowColor: .green)
     default:
         break
     }

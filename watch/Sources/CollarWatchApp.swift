@@ -27,6 +27,7 @@ struct CollarWatchApp: App {
 final class Status: ObservableObject {
     static let shared = Status()
     @Published var lastSuccess: Date?
+    @Published var lastUpToDate: Date?
     @Published var lastBatchSize: Int = 0
     @Published var lastFailure: String?
     @Published var lastBackgroundWake: Date?
@@ -36,6 +37,7 @@ final class Status: ObservableObject {
     private init() {
         let ud = UserDefaults.standard
         lastSuccess = ud.object(forKey: "st.lastSuccess") as? Date
+        lastUpToDate = ud.object(forKey: "st.lastUpToDate") as? Date
         lastBatchSize = ud.integer(forKey: "st.lastBatch")
         lastFailure = ud.string(forKey: "st.lastFailure")
         lastBackgroundWake = ud.object(forKey: "st.lastBgWake") as? Date
@@ -78,9 +80,21 @@ final class Status: ObservableObject {
     func note(success at: Date) {
         DispatchQueue.main.async {
             self.lastSuccess = at
+            self.lastUpToDate = at
             self.lastFailure = nil
             let ud = UserDefaults.standard
             ud.set(at, forKey: "st.lastSuccess")
+            ud.set(at, forKey: "st.lastUpToDate")
+            ud.removeObject(forKey: "st.lastFailure")
+        }
+    }
+
+    func noteUpToDate(_ at: Date) {
+        DispatchQueue.main.async {
+            self.lastUpToDate = at
+            self.lastFailure = nil
+            let ud = UserDefaults.standard
+            ud.set(at, forKey: "st.lastUpToDate")
             ud.removeObject(forKey: "st.lastFailure")
         }
     }
@@ -101,6 +115,13 @@ struct StatusView: View {
     @State private var busy = false
     @State private var showWorkoutPicker = false
     @State private var showEndConfirm = false
+    @State private var showBreathing = false
+    @State private var replyDraft = ""
+    @State private var moodNoteTarget: (tag: String, title: String)?
+    @State private var moodNoteDraft = ""
+    @State private var moodNoteHideTask: Task<Void, Never>?
+
+    private let iceLakeBlue = Color(red: 0.357, green: 0.553, blue: 0.937)
 
     private func batteryTint(_ score: Int) -> Color {
         if score >= 75 { return .green }
@@ -121,16 +142,56 @@ struct StatusView: View {
         Button(title) {
             Task { await summaryClient.sendCheckin(tag: tag) }
         }
-        .tint(isSelected ? Color.blue : nil)
+        .tint(isSelected ? iceLakeBlue : nil)
     }
 
     @ViewBuilder
     private func moodButton(_ title: String, tag: String) -> some View {
         let isSelected = summaryClient.summary?.mood_tag == tag
         Button(title) {
-            Task { await summaryClient.sendCheckin(tag: tag) }
+            if isSelected {
+                moodNoteHideTask?.cancel()
+                moodNoteTarget = nil
+                moodNoteDraft = ""
+                Task { await summaryClient.sendCheckin(tag: tag) }
+            } else {
+                moodNoteDraft = ""
+                moodNoteTarget = (tag, title)
+                moodNoteHideTask?.cancel()
+                moodNoteHideTask = Task {
+                    try? await Task.sleep(nanoseconds: 18_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        if moodNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            moodNoteTarget = nil
+                        }
+                    }
+                }
+                Task { await summaryClient.sendCheckin(tag: tag) }
+            }
         }
         .tint(isSelected ? Color.pink : nil)
+    }
+
+    private func submitReply() {
+        let text = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        replyDraft = ""
+        Task {
+            _ = await summaryClient.sendWatchReply(text: text, source: "watch_voice")
+        }
+    }
+
+    private func submitMoodNote() {
+        guard let target = moodNoteTarget else { return }
+        let note = moodNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        moodNoteHideTask?.cancel()
+        moodNoteTarget = nil
+        moodNoteDraft = ""
+        guard !note.isEmpty else { return }
+        Task {
+            _ = await summaryClient.sendCheckin(tag: target.tag, note: note)
+        }
     }
 
     private var notifLabel: String {
@@ -168,6 +229,18 @@ struct StatusView: View {
         return parts.isEmpty ? (s.prescription_short ?? "已连线") : parts.joined(separator: " · ")
     }
 
+    private func heroMetricsLine(summary s: WatchSummaryPayload?) -> String {
+        guard let s = s else { return "" }
+        var parts: [String] = []
+        if let hr = s.latest_hr_bpm {
+            parts.append("♥\(Int(hr.rounded()))")
+        }
+        if let steps = s.steps_today, steps > 0 {
+            parts.append("👣\(steps)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private func heroTopRight(summary s: WatchSummaryPayload?) -> String {
         guard let s = s else { return "HRV" }
         if let bat = s.battery {
@@ -176,9 +249,16 @@ struct StatusView: View {
         return "HRV"
     }
 
+    private func shouldHighlightBreathing(summary s: WatchSummaryPayload?, emoteKey: String) -> Bool {
+        if let st = s?.stress, st >= 65 { return true }
+        if let m = s?.mood_tag, ["angry", "irritable", "aggrieved"].contains(m) { return true }
+        return ["high_stress", "tense", "angry", "irritable", "aggrieved"].contains(emoteKey)
+    }
+
     var body: some View {
         Group {
             if liveWorkout.isActive {
+                let zone = liveWorkout.heartRateZone
                 ScrollView {
                     VStack(spacing: 6) {
                         HStack(spacing: 4) {
@@ -207,12 +287,29 @@ struct StatusView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 1)
 
-                        Text("\(Int(liveWorkout.activeEnergyKcal)) 千卡"
-                             + (liveWorkout.isPaused ? " · 已暂停" : ""))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        VStack(spacing: 3) {
+                            HStack(spacing: 4) {
+                                Text(zone.label)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(zone.color)
+                                Text("· \(Int(liveWorkout.activeEnergyKcal)) 千卡"
+                                     + (liveWorkout.isPaused ? " · 暂停" : ""))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.white.opacity(0.18)).frame(height: 5)
+                                    Capsule()
+                                        .fill(zone.color)
+                                        .frame(width: max(8, geo.size.width * zone.progress), height: 5)
+                                }
+                            }
+                            .frame(height: 6)
+                            .padding(.horizontal, 12)
+                        }
 
                         if liveWorkout.ending {
                             Text("正在保存收尾…")
@@ -245,7 +342,10 @@ struct StatusView: View {
                 }
             } else {
                 let emote = resolveKuriEmote(summary: summaryClient.summary)
+                let metricsLine = heroMetricsLine(summary: summaryClient.summary)
+                let needBreath = shouldHighlightBreathing(summary: summaryClient.summary, emoteKey: emote.key)
                 TabView {
+                    // Page 1: Kuri 全屏主页
                     ZStack {
                         RadialGradient(
                             colors: [emote.bgGlowColor.opacity(0.46), Color.black],
@@ -255,17 +355,23 @@ struct StatusView: View {
                         )
                         .ignoresSafeArea()
 
-                        VStack(spacing: 3) {
+                        VStack(spacing: 2) {
                             HStack {
                                 if measurer.measuring {
                                     HStack(spacing: 3) {
                                         Image(systemName: "heart.fill")
                                             .foregroundStyle(.pink)
                                             .symbolEffect(.pulse)
-                                        Text(measurer.currentHeartRate > 0 ? "\(Int(measurer.currentHeartRate))" : "…")
+                                        Text(measurer.currentHeartRate > 0
+                                             ? "\(Int(measurer.currentHeartRate)) · \(measurer.secondsLeft)s"
+                                             : "测心跳 \(measurer.secondsLeft)s")
                                             .monospacedDigit()
                                     }
                                     .font(.caption2.weight(.semibold))
+                                } else if summaryClient.refreshing {
+                                    Text("刷新中…")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
                                 } else {
                                     Text("徐聿")
                                         .font(.caption2.weight(.semibold))
@@ -281,14 +387,14 @@ struct StatusView: View {
                             Spacer(minLength: 0)
 
                             AnimatedKuriView(emoteKey: emote.key)
-                                .frame(width: 96, height: 96)
+                                .frame(width: 90, height: 90)
                                 .onTapGesture {
                                     WKInterfaceDevice.current().play(.click)
                                     Task { await WatchSummaryClient.shared.refresh(reloadWidget: true) }
                                 }
 
                             Text(emote.title)
-                                .font(.system(size: 19, weight: .bold, design: .rounded))
+                                .font(.system(size: 18, weight: .bold, design: .rounded))
                                 .foregroundStyle(emote.tintColor)
                                 .lineLimit(1)
 
@@ -297,21 +403,159 @@ struct StatusView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
 
-                            Text("左滑打卡 →")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
+                            if !metricsLine.isEmpty {
+                                Text(metricsLine)
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary.opacity(0.9))
+                                    .lineLimit(1)
+                            }
+
+                            if needBreath {
+                                Button {
+                                    showBreathing = true
+                                } label: {
+                                    Text("🫧 喘口气")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(iceLakeBlue)
+                                .controlSize(.mini)
+                                .padding(.top, 1)
+                            } else if let msg = summaryClient.summary?.xuyu_latest_msg, !msg.isEmpty {
+                                Text("💙 \(msg)")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(iceLakeBlue.opacity(0.95))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 6)
+                            } else {
+                                Text("左滑传话 / 心情 →")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                         .padding(.bottom, 4)
                     }
 
+                    // Page 2: 传纸条 & 此刻心情
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 4) {
+                                    Text("💙 徐聿刚说")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(iceLakeBlue)
+                                    Spacer()
+                                    if let msgAt = summaryClient.summary?.xuyu_latest_at {
+                                        Text(Date(timeIntervalSince1970: msgAt).formatted(date: .omitted, time: .shortened))
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let msg = summaryClient.summary?.xuyu_latest_msg, !msg.isEmpty {
+                                    Text(msg)
+                                        .font(.caption2)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(4)
+                                } else {
+                                    Text("点这里刷新他最新那句话")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(7)
+                            .background(iceLakeBlue.opacity(0.16))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .onTapGesture {
+                                WKInterfaceDevice.current().play(.click)
+                                Task { await WatchSummaryClient.shared.refresh() }
+                            }
+
+                            VStack(spacing: 4) {
+                                TextField("🎙️ 说一句给徐聿", text: $replyDraft)
+                                    .font(.caption2)
+                                    .submitLabel(.send)
+                                    .onSubmit { submitReply() }
+                                    .disabled(summaryClient.replyBusy)
+
+                                HStack(spacing: 4) {
+                                    Button("😽想你") {
+                                        Task { _ = await summaryClient.sendWatchReply(text: "想你啦", source: "watch_quick") }
+                                    }
+                                    Button("💼在忙") {
+                                        Task { _ = await summaryClient.sendWatchReply(text: "在忙，晚点回你", source: "watch_quick") }
+                                    }
+                                    Button("🏠回家") {
+                                        Task { _ = await summaryClient.sendWatchReply(text: "准备回家啦", source: "watch_quick") }
+                                    }
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.bordered)
+                                .disabled(summaryClient.replyBusy)
+
+                                if let rf = summaryClient.replyFeedback, !rf.isEmpty {
+                                    Text(rf)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            Divider().opacity(0.35)
+
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles").foregroundStyle(.pink)
+                                Text("此刻心情（再点取消）").font(.caption2.weight(.semibold))
+                            }
+
+                            VStack(spacing: 4) {
+                                HStack(spacing: 4) {
+                                    moodButton("😻开心", tag: "happy")
+                                    moodButton("😽想你", tag: "miss_you")
+                                }
+                                HStack(spacing: 4) {
+                                    moodButton("🙀烦躁", tag: "irritable")
+                                    moodButton("😾生气", tag: "angry")
+                                }
+                                HStack(spacing: 4) {
+                                    moodButton("😿委屈", tag: "aggrieved")
+                                    moodButton("🐱平静", tag: "calm")
+                                }
+                                if let target = moodNoteTarget {
+                                    HStack(spacing: 4) {
+                                        TextField("🎙️ \(target.title)原因(可选)", text: $moodNoteDraft)
+                                            .font(.caption2)
+                                            .submitLabel(.send)
+                                            .onSubmit { submitMoodNote() }
+                                        Button("✕") {
+                                            moodNoteHideTask?.cancel()
+                                            moodNoteTarget = nil
+                                            moodNoteDraft = ""
+                                        }
+                                        .font(.caption2)
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let fb = summaryClient.moodFeedback, !fb.isEmpty {
+                                    Text(fb)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.bordered)
+                            .disabled(summaryClient.checkinBusy)
+                        }
+                    }
+
+                    // Page 3: 身体电量 & 体感 & 快捷行动
                     ScrollView {
                         VStack(spacing: 6) {
                             HStack(spacing: 4) {
                                 Image(systemName: "heart.circle.fill").foregroundStyle(.pink)
-                                Text("体力 & 体感").font(.footnote.weight(.semibold))
+                                Text("电量 & 行动").font(.footnote.weight(.semibold))
                             }
 
-                            // 服务端下过测量指令时自动进入,佩戴者零操作
                             if measurer.measuring {
                                 VStack(spacing: 2) {
                                     Image(systemName: "heart.fill")
@@ -324,6 +568,10 @@ struct StatusView: View {
                                         .font(.caption2).foregroundStyle(.secondary)
                                 }
                                 .padding(.vertical, 2)
+                            } else if let manSum = measurer.lastManualSummary {
+                                Text(manSum)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.pink)
                             }
 
                             if let s = summaryClient.summary, (s.battery != nil || s.stress != nil) {
@@ -372,6 +620,12 @@ struct StatusView: View {
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                     }
+                                    if let adv = s.emotion_advice, !adv.isEmpty {
+                                        Text(adv)
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(7)
@@ -389,7 +643,7 @@ struct StatusView: View {
                                     checkinButton("🙀头疼", tag: "headache")
                                 }
                                 checkinButton("😾姨妈不适", tag: "period_pain")
-                                if let fb = summaryClient.lastCheckinFeedback, !fb.isEmpty {
+                                if let fb = summaryClient.bodyFeedback, !fb.isEmpty {
                                     Text(fb)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
@@ -399,47 +653,52 @@ struct StatusView: View {
                             .buttonStyle(.bordered)
                             .disabled(summaryClient.checkinBusy)
 
-                            Text("再左滑记心情 / 运动 →")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                            Button {
+                                showWorkoutPicker = true
+                            } label: {
+                                Label("开始运动", systemImage: "figure.run")
+                            }
+                            .tint(.pink)
+                            .disabled(measurer.measuring)
+
+                            Button {
+                                measurer.startManual(duration: 30)
+                            } label: {
+                                Label(
+                                    measurer.measuring ? "测量中 \(measurer.secondsLeft)s" : "测一次心跳",
+                                    systemImage: "waveform.path.ecg"
+                                )
+                            }
+                            .tint(.red)
+                            .disabled(measurer.measuring || liveWorkout.isActive)
+
+                            Button {
+                                showBreathing = true
+                            } label: {
+                                Label("呼吸引导 · 1分钟", systemImage: "wind")
+                            }
+                            .tint(iceLakeBlue)
                         }
                     }
 
+                    // Page 4: 同步状态 & 权限
                     ScrollView {
                         VStack(spacing: 6) {
                             HStack(spacing: 4) {
-                                Image(systemName: "sparkles").foregroundStyle(.pink)
-                                Text("此刻心情").font(.footnote.weight(.semibold))
+                                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                    .foregroundStyle(iceLakeBlue)
+                                Text("同步 & 权限")
+                                    .font(.footnote.weight(.semibold))
                             }
-
-                            VStack(spacing: 4) {
-                                HStack(spacing: 4) {
-                                    moodButton("😻开心", tag: "happy")
-                                    moodButton("😽想你", tag: "miss_you")
-                                }
-                                HStack(spacing: 4) {
-                                    moodButton("🙀烦躁", tag: "irritable")
-                                    moodButton("😾生气", tag: "angry")
-                                }
-                                HStack(spacing: 4) {
-                                    moodButton("😿委屈", tag: "aggrieved")
-                                    moodButton("🐱平静", tag: "calm")
-                                }
-                                if let fb = summaryClient.lastCheckinFeedback, !fb.isEmpty {
-                                    Text(fb)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .font(.caption2)
-                            .buttonStyle(.bordered)
-                            .disabled(summaryClient.checkinBusy)
 
                             Group {
                                 if let at = status.lastSuccess {
-                                    Text("上次 \(at.formatted(date: .omitted, time: .shortened)) · \(status.lastBatchSize) 条")
+                                    Text("上次上传 \(at.formatted(date: .omitted, time: .shortened)) · \(status.lastBatchSize) 条")
                                 } else {
                                     Text("还没有成功上报过")
+                                }
+                                if let utd = status.lastUpToDate {
+                                    Text("已是最新 \(utd.formatted(date: .omitted, time: .shortened))")
                                 }
                             }
                             .font(.caption2)
@@ -452,14 +711,6 @@ struct StatusView: View {
                             if let f = status.lastFailure {
                                 Text(f).font(.caption2).foregroundStyle(.red)
                             }
-
-                            Button {
-                                showWorkoutPicker = true
-                            } label: {
-                                Label("开始运动", systemImage: "figure.run")
-                            }
-                            .tint(.pink)
-                            .disabled(measurer.measuring)
 
                             Button(busy ? "上报中…" : "立即上报") {
                                 busy = true
@@ -524,6 +775,9 @@ struct StatusView: View {
                 }
                 .navigationTitle("选运动类型")
             }
+        }
+        .sheet(isPresented: $showBreathing) {
+            BreathingGuideView()
         }
         .confirmationDialog("结束本次运动？", isPresented: $showEndConfirm, titleVisibility: .visible) {
             Button("保存并结束") {

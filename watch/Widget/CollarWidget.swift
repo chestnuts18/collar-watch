@@ -7,11 +7,15 @@ struct WidgetSummarySnapshot: Codable {
     let vitals_status: String?
     let hrv_ms: Double?
     let hrv_latest_at: Double?
+    let latest_hr_bpm: Double?
     let stress: Int?
     let stress_level: String?
     let checkin_tag: String?
     let mood_tag: String?
     let quadrant: String?
+    let kuri_key: String?
+    let kuri_title: String?
+    let kuri_tint: String?
     let updated_at: Double?
 }
 
@@ -22,19 +26,24 @@ struct CollarEntry: TimelineEntry {
     let vitalsAlert: Bool
     let hrvMs: Double?
     let hrvLatestAt: Double?
+    let latestHrBpm: Double?
     let stress: Int?
     let stressLevel: String?
     let checkinTag: String?
     let moodTag: String?
     let quadrant: String?
+    let kuriKey: String?
+    let kuriTitle: String?
+    let kuriTint: String?
 }
 
 struct CollarProvider: TimelineProvider {
     private static let cacheKey = "widget.summary.cache.v1"
-    private static let endpoints = [
-        "http://192.168.3.218:8080/api/health/watch/summary",
-        "https://api-b3eac1ab.kuriyu.love/api/health/watch/summary",
-        "https://api-5d158ee9.kuriyu.love/api/health/watch/summary",
+    private static let lastEndpointIdxKey = "widget.lastEndpointIdx.v1"
+    private static let endpoints: [(url: String, timeout: TimeInterval)] = [
+        ("http://192.168.3.218:8080/api/health/watch/summary", 1.2),
+        ("https://api-b3eac1ab.kuriyu.love/api/health/watch/summary", 3.5),
+        ("https://api-5d158ee9.kuriyu.love/api/health/watch/summary", 4.0),
     ]
 
     func placeholder(in context: Context) -> CollarEntry {
@@ -45,11 +54,15 @@ struct CollarProvider: TimelineProvider {
             vitalsAlert: false,
             hrvMs: 42,
             hrvLatestAt: Date().timeIntervalSince1970,
+            latestHrBpm: 72,
             stress: 38,
             stressLevel: "平稳",
             checkinTag: nil,
             moodTag: nil,
-            quadrant: "relaxed"
+            quadrant: "relaxed",
+            kuriKey: "steady",
+            kuriTitle: "状态平稳",
+            kuriTint: "mint"
         )
     }
 
@@ -74,11 +87,15 @@ struct CollarProvider: TimelineProvider {
             vitalsAlert: snap.vitals_status == "alert",
             hrvMs: snap.hrv_ms,
             hrvLatestAt: snap.hrv_latest_at,
+            latestHrBpm: snap.latest_hr_bpm,
             stress: snap.stress,
             stressLevel: snap.stress_level,
             checkinTag: snap.checkin_tag,
             moodTag: snap.mood_tag,
-            quadrant: snap.quadrant
+            quadrant: snap.quadrant,
+            kuriKey: snap.kuri_key,
+            kuriTitle: snap.kuri_title,
+            kuriTint: snap.kuri_tint
         )
     }
 
@@ -90,25 +107,64 @@ struct CollarProvider: TimelineProvider {
         return entry(from: snap)
     }
 
+    private static func fetchOne(
+        idx: Int,
+        token: String
+    ) async -> (idx: Int, data: Data, snap: WidgetSummarySnapshot)? {
+        guard idx >= 0 && idx < endpoints.count else { return nil }
+        let spec = endpoints[idx]
+        guard let url = URL(string: spec.url) else { return nil }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = spec.timeout
+        cfg.timeoutIntervalForResource = spec.timeout + 0.5
+        let session = URLSession(configuration: cfg)
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue(token, forHTTPHeaderField: "X-Health-Token")
+        req.timeoutInterval = spec.timeout
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let snap = try? JSONDecoder().decode(WidgetSummarySnapshot.self, from: data) else {
+            return nil
+        }
+        return (idx, data, snap)
+    }
+
     private func fetchOrCachedEntry() async -> CollarEntry {
         let token = Bundle.main.object(forInfoDictionaryKey: "WATCH_HEALTH_TOKEN") as? String ?? ""
         if !token.isEmpty {
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 3
-            cfg.timeoutIntervalForResource = 4
-            let session = URLSession(configuration: cfg)
-            for rawUrl in Self.endpoints {
-                guard let url = URL(string: rawUrl) else { continue }
-                var req = URLRequest(url: url)
-                req.httpMethod = "GET"
-                req.setValue(token, forHTTPHeaderField: "X-Health-Token")
-                req.timeoutInterval = 3
-                if let (data, resp) = try? await session.data(for: req),
-                   (resp as? HTTPURLResponse)?.statusCode == 200,
-                   let snap = try? JSONDecoder().decode(WidgetSummarySnapshot.self, from: data) {
-                    UserDefaults.standard.set(data, forKey: Self.cacheKey)
-                    return entry(from: snap)
+            let preferredIdx = UserDefaults.standard.integer(forKey: Self.lastEndpointIdxKey)
+            let safeIdx = (preferredIdx >= 0 && preferredIdx < Self.endpoints.count) ? preferredIdx : 0
+
+            // 先试上次成功的端点，在家不打扰外网，出门不傻等 LAN
+            if let hit = await Self.fetchOne(idx: safeIdx, token: token) {
+                UserDefaults.standard.set(hit.data, forKey: Self.cacheKey)
+                return entry(from: hit.snap)
+            }
+
+            // 其余端点并行竞速，谁先 200 OK 立刻采纳并记住新路线
+            let restIndices = (0..<Self.endpoints.count).filter { $0 != safeIdx }
+            let winner = await withTaskGroup(
+                of: (idx: Int, data: Data, snap: WidgetSummarySnapshot)?.self
+            ) { group in
+                for idx in restIndices {
+                    group.addTask {
+                        await Self.fetchOne(idx: idx, token: token)
+                    }
                 }
+                while let result = await group.next() {
+                    if let hit = result {
+                        group.cancelAll()
+                        return hit
+                    }
+                }
+                return nil
+            }
+
+            if let hit = winner {
+                UserDefaults.standard.set(hit.idx, forKey: Self.lastEndpointIdxKey)
+                UserDefaults.standard.set(hit.data, forKey: Self.cacheKey)
+                return entry(from: hit.snap)
             }
         }
         return cachedEntry() ?? CollarEntry(
@@ -118,11 +174,15 @@ struct CollarProvider: TimelineProvider {
             vitalsAlert: false,
             hrvMs: nil,
             hrvLatestAt: nil,
+            latestHrBpm: nil,
             stress: nil,
             stressLevel: nil,
             checkinTag: nil,
             moodTag: nil,
-            quadrant: nil
+            quadrant: nil,
+            kuriKey: nil,
+            kuriTitle: nil,
+            kuriTint: nil
         )
     }
 }
@@ -133,7 +193,24 @@ private struct WidgetKuriState {
     let tint: Color
 }
 
+private func widgetColor(fromName name: String?) -> Color {
+    switch (name ?? "").lowercased() {
+    case "red": return .red
+    case "orange": return .orange
+    case "yellow": return .yellow
+    case "green": return .green
+    case "indigo": return .indigo
+    case "pink": return .pink
+    default: return .mint
+    }
+}
+
 private func resolveWidgetKuri(entry: CollarEntry) -> WidgetKuriState {
+    if let k = entry.kuriKey, !k.isEmpty,
+       let t = entry.kuriTitle, !t.isEmpty {
+        return WidgetKuriState(key: k, title: t, tint: widgetColor(fromName: entry.kuriTint))
+    }
+
     if entry.vitalsAlert {
         return WidgetKuriState(key: "sick", title: "注意体征", tint: Color(red: 1.0, green: 0.4, blue: 0.4))
     }
@@ -148,6 +225,8 @@ private func resolveWidgetKuri(entry: CollarEntry) -> WidgetKuriState {
         return WidgetKuriState(key: "miss_you", title: "想老公啦", tint: .pink)
     case "happy":
         return WidgetKuriState(key: "happy", title: "开心雀跃", tint: .yellow)
+    case "calm":
+        return WidgetKuriState(key: "relaxed", title: "松弛惬意", tint: .green)
     default:
         break
     }
@@ -185,42 +264,49 @@ private func resolveWidgetKuri(entry: CollarEntry) -> WidgetKuriState {
 
 private struct StressGradientBar: View {
     @Environment(\.widgetRenderingMode) private var renderingMode
-    let stress: Int
+    let stress: Int?
 
     var body: some View {
         GeometryReader { geo in
             let w = max(24, geo.size.width)
-            let pct = max(0.0, min(1.0, Double(stress) / 100.0))
-            let fillW = max(8, w * pct)
-            let knobX = max(0, min(w - 9, w * pct - 4.5))
-            ZStack(alignment: .leading) {
-                if renderingMode == .fullColor {
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [.green, .yellow, .orange, .red],
-                                startPoint: .leading,
-                                endPoint: .trailing
+            if let st = stress {
+                let pct = max(0.0, min(1.0, Double(st) / 100.0))
+                let fillW = max(8, w * pct)
+                let knobX = max(0, min(w - 9, w * pct - 4.5))
+                ZStack(alignment: .leading) {
+                    if renderingMode == .fullColor {
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [.green, .yellow, .orange, .red],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
                             )
-                        )
-                        .frame(height: 6)
-                    Circle()
-                        .fill(Color.white)
-                        .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1.5))
-                        .frame(width: 9, height: 9)
-                        .offset(x: knobX)
-                } else {
-                    Capsule()
-                        .fill(Color.white.opacity(0.28))
-                        .frame(height: 6)
-                    Capsule()
-                        .fill(Color.white.opacity(0.85))
-                        .frame(width: fillW, height: 6)
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 9, height: 9)
-                        .offset(x: knobX)
+                            .frame(height: 6)
+                        Circle()
+                            .fill(Color.white)
+                            .overlay(Circle().stroke(Color.black.opacity(0.65), lineWidth: 1.5))
+                            .frame(width: 9, height: 9)
+                            .offset(x: knobX)
+                    } else {
+                        Capsule()
+                            .fill(Color.white.opacity(0.28))
+                            .frame(height: 6)
+                        Capsule()
+                            .fill(Color.white.opacity(0.85))
+                            .frame(width: fillW, height: 6)
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 9, height: 9)
+                            .offset(x: knobX)
+                    }
                 }
+            } else {
+                Capsule()
+                    .fill(Color.white.opacity(0.20))
+                    .frame(height: 6)
+                    .padding(.top, 2)
             }
         }
         .frame(height: 10)
@@ -259,6 +345,8 @@ struct CollarComplicationView: View {
             parts.append("\(tm) · \(Int(hrv.rounded()))ms")
         } else if let hrv = entry.hrvMs {
             parts.append("HRV \(Int(hrv.rounded()))ms")
+        } else if let hr = entry.latestHrBpm {
+            parts.append("♥\(Int(hr.rounded()))")
         }
         if let bat = entry.battery {
             parts.append("⚡\(bat)")
@@ -286,7 +374,7 @@ struct CollarComplicationView: View {
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                        StressGradientBar(stress: entry.stress ?? 35)
+                        StressGradientBar(stress: entry.stress)
                             .padding(.top, 2)
                     }
                 }
