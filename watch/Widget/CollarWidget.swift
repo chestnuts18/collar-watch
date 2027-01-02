@@ -40,6 +40,8 @@ struct CollarEntry: TimelineEntry {
 struct CollarProvider: TimelineProvider {
     private static let cacheKey = "widget.summary.cache.v1"
     private static let lastEndpointIdxKey = "widget.lastEndpointIdx.v1"
+    private static let lastLanProbeAtKey = "widget.lastLanProbeAt.v1"
+    private static let lastFetchOkAtKey = "widget.lastFetchOkAt.v1"
     private static let endpoints: [(url: String, timeout: TimeInterval)] = [
         ("http://192.168.3.218:8080/api/health/watch/summary", 1.2),
         ("https://api-b3eac1ab.kuriyu.love/api/health/watch/summary", 3.5),
@@ -115,19 +117,21 @@ struct CollarProvider: TimelineProvider {
 
     private static func fetchOne(
         idx: Int,
-        token: String
+        token: String,
+        timeoutOverride: TimeInterval? = nil
     ) async -> EndpointFetchHit? {
         guard idx >= 0 && idx < endpoints.count else { return nil }
         let spec = endpoints[idx]
         guard let url = URL(string: spec.url) else { return nil }
+        let timeout = timeoutOverride ?? spec.timeout
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = spec.timeout
-        cfg.timeoutIntervalForResource = spec.timeout + 0.5
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout + 0.5
         let session = URLSession(configuration: cfg)
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue(token, forHTTPHeaderField: "X-Health-Token")
-        req.timeoutInterval = spec.timeout
+        req.timeoutInterval = timeout
         guard let (data, resp) = try? await session.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let snap = try? JSONDecoder().decode(WidgetSummarySnapshot.self, from: data) else {
@@ -137,14 +141,32 @@ struct CollarProvider: TimelineProvider {
     }
 
     private func fetchOrCachedEntry() async -> CollarEntry {
+        let nowTs = Date().timeIntervalSince1970
+        if nowTs - UserDefaults.standard.double(forKey: Self.lastFetchOkAtKey) < 5.0,
+           let cached = cachedEntry() {
+            return cached
+        }
         let token = Bundle.main.object(forInfoDictionaryKey: "WATCH_HEALTH_TOKEN") as? String ?? ""
         if !token.isEmpty {
             let preferredIdx = UserDefaults.standard.integer(forKey: Self.lastEndpointIdxKey)
             let safeIdx = (preferredIdx >= 0 && preferredIdx < Self.endpoints.count) ? preferredIdx : 0
 
+            // 在外网路线时每 10 分钟快速回探一次局域网，回家后自动切回内网
+            if safeIdx != 0,
+               nowTs - UserDefaults.standard.double(forKey: Self.lastLanProbeAtKey) >= 600 {
+                UserDefaults.standard.set(nowTs, forKey: Self.lastLanProbeAtKey)
+                if let lanHit = await Self.fetchOne(idx: 0, token: token, timeoutOverride: 0.7) {
+                    UserDefaults.standard.set(0, forKey: Self.lastEndpointIdxKey)
+                    UserDefaults.standard.set(lanHit.data, forKey: Self.cacheKey)
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastFetchOkAtKey)
+                    return entry(from: lanHit.snap)
+                }
+            }
+
             // 先试上次成功的端点，在家不打扰外网，出门不傻等 LAN
             if let hit = await Self.fetchOne(idx: safeIdx, token: token) {
                 UserDefaults.standard.set(hit.data, forKey: Self.cacheKey)
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastFetchOkAtKey)
                 return entry(from: hit.snap)
             }
 
@@ -168,6 +190,7 @@ struct CollarProvider: TimelineProvider {
             if let hit = winner {
                 UserDefaults.standard.set(hit.idx, forKey: Self.lastEndpointIdxKey)
                 UserDefaults.standard.set(hit.data, forKey: Self.cacheKey)
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastFetchOkAtKey)
                 return entry(from: hit.snap)
             }
         }

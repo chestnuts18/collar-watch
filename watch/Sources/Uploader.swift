@@ -11,6 +11,8 @@ final class Uploader: NSObject, URLSessionDataDelegate {
     static let shared = Uploader()
     static let sessionID = "com.example.collarwatch.upload"
     private static let pendingKey = "pendingAnchors"
+    private static let pendingSleepSigsKey = "pendingSleepSigs"
+    private static let pendingLogSeqKey = "pendingLogSeq"
     private static let lastBatteryKey = "uploader.lastReportedBattery"
     private static let lastBatteryStateKey = "uploader.lastReportedBatteryState"
     private static let lastBatteryPingAtKey = "uploader.lastBatteryPingAt"
@@ -52,7 +54,7 @@ final class Uploader: NSObject, URLSessionDataDelegate {
         return Date().timeIntervalSince(lastPing) >= minInterval
     }
 
-    func send(samples: [Sample], pendingAnchors: [String: Data]) throws {
+    func send(samples: [Sample], pendingAnchors: [String: Data], pendingSleepSigs: [String] = []) throws {
         WatchLog.log("send \(samples.count) samples")
         let battery = WKInterfaceDevice.current().batteryLevel
         let bState = batteryStateString()
@@ -60,6 +62,7 @@ final class Uploader: NSObject, URLSessionDataDelegate {
         if samples.isEmpty {
             // 空批照常提交游标；若手表正在充电/刚充满，发一条轻量电量心跳
             HealthCollector.commit(anchors: pendingAnchors)
+            SleepAggregator.commit(sigs: pendingSleepSigs)
             Status.shared.noteUpToDate(Date())
             guard shouldSendBatteryHeartbeat(battery: Double(battery), state: bState) else {
                 return
@@ -67,13 +70,14 @@ final class Uploader: NSObject, URLSessionDataDelegate {
             WatchLog.log("send battery heartbeat bat=\(Int(battery * 100))% state=\(bState)")
         }
 
+        let (unsentLogs, maxLogSeq) = WatchLog.dumpUnsent()
         let iso = ISO8601DateFormatter()
         let payload: [String: Any] = [
             "source": Config.source,
             "samples": samples.map { $0.asJSON(iso: iso) },
-            // 客户端日志随行(2026-08-19):服务端落盘 data/watch_client_logs.log,
-            // 挂起时段发生了什么由下一次成功 POST 带出
-            "log": WatchLog.dump(),
+            // 客户端增量日志随行:服务端落盘 data/watch_client_logs.log,
+            // 只发上次 200 成功之后的新增行，挂起时段由下一次成功 POST 带出
+            "log": unsentLogs,
             // 电量感知(2026-08-20; 2026-12-24 增加充电状态供充满电通知):
             "battery": battery,
             "battery_state": bState,
@@ -87,11 +91,18 @@ final class Uploader: NSObject, URLSessionDataDelegate {
 
         // 覆盖窗口:后台任务由系统串行调度,与手动触发重叠的概率极小;
         // 即便覆盖也只是丢一次游标提交,下次重查重传,幂等安全。
+        let ud = UserDefaults.standard
         if !samples.isEmpty {
-            UserDefaults.standard.set(pendingAnchors, forKey: Self.pendingKey)
+            ud.set(pendingAnchors, forKey: Self.pendingKey)
         } else {
-            UserDefaults.standard.removeObject(forKey: Self.pendingKey)
+            ud.removeObject(forKey: Self.pendingKey)
         }
+        if !pendingSleepSigs.isEmpty {
+            ud.set(pendingSleepSigs, forKey: Self.pendingSleepSigsKey)
+        } else {
+            ud.removeObject(forKey: Self.pendingSleepSigsKey)
+        }
+        ud.set(maxLogSeq, forKey: Self.pendingLogSeqKey)
 
         stateLock.lock()
         pendingBattery = (Double(battery), bState)
@@ -120,11 +131,18 @@ final class Uploader: NSObject, URLSessionDataDelegate {
         stateLock.unlock()
 
         if error == nil, (200..<300).contains(code) {
-            if let anchors = UserDefaults.standard.dictionary(forKey: Self.pendingKey) as? [String: Data] {
+            let ud = UserDefaults.standard
+            if let anchors = ud.dictionary(forKey: Self.pendingKey) as? [String: Data] {
                 HealthCollector.commit(anchors: anchors)
             }
+            if let sigs = ud.stringArray(forKey: Self.pendingSleepSigsKey) {
+                SleepAggregator.commit(sigs: sigs)
+            }
+            let ackSeq = ud.integer(forKey: Self.pendingLogSeqKey)
+            if ackSeq > 0 {
+                WatchLog.markSent(upTo: ackSeq)
+            }
             if let (bat, bst) = batSnapshot, bat >= 0 {
-                let ud = UserDefaults.standard
                 ud.set(bat, forKey: Self.lastBatteryKey)
                 ud.set(bst, forKey: Self.lastBatteryStateKey)
                 ud.set(Date(), forKey: Self.lastBatteryPingAtKey)
@@ -141,7 +159,10 @@ final class Uploader: NSObject, URLSessionDataDelegate {
             // 失败提前重试(2026-08-19):原来只能等 15-35min 下一档,现在约 15min 后再来一次
             Scheduler.scheduleNext()
         }
-        UserDefaults.standard.removeObject(forKey: Self.pendingKey)
+        let ud = UserDefaults.standard
+        ud.removeObject(forKey: Self.pendingKey)
+        ud.removeObject(forKey: Self.pendingSleepSigsKey)
+        ud.removeObject(forKey: Self.pendingLogSeqKey)
         cleanupTempFiles()
         DispatchQueue.main.async {
             self.pendingSessionTask?()

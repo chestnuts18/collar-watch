@@ -89,19 +89,20 @@ enum Scheduler {
         }
 
         let sleep: [Sample]
+        let sleepSigs: [String]
         if let r = await withTimeout(10, { await SleepAggregator.collect(store: HealthCollector.shared.store) }) {
-            sleep = r
+            (sleep, sleepSigs) = (r.samples, r.pendingSigs)
             WatchLog.log("sleep done n=\(sleep.count) \(ms())ms")
         } else {
             WatchLog.log("sleep timeout \(ms())ms — send without sleep")
-            sleep = []
+            (sleep, sleepSigs) = ([], [])
         }
 
         // 上传回归作者原版（2026-09-03）：前后台统一 background URLSession
         // 发完即走——窗口内只花写文件+resume 的时间，传输由系统后台完成，
         // didComplete 收尾 commit。
         do {
-            try Uploader.shared.send(samples: samples + sleep, pendingAnchors: anchors)
+            try Uploader.shared.send(samples: samples + sleep, pendingAnchors: anchors, pendingSleepSigs: sleepSigs)
             sendSucceeded = true
         } catch {
             Status.shared.note(failure: -1, message: error.localizedDescription)

@@ -53,14 +53,16 @@ final class BackgroundDelivery: @unchecked Sendable {
                         }
                     }
                     DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: fallback)
-                    Task {
-                        let latest = await HealthCollector.shared.fetchLatestHeartRate(timeout: 2.5)
+                    Task(priority: .userInitiated) {
+                        let latest = await HealthCollector.shared.fetchLatestHeartRate(timeout: 1.5)
                         let recentHighHR = latest.map {
                             Date().timeIntervalSince($0.at) < 5 * 60 && $0.bpm >= 110
                         } ?? false
                         if (recentHighHR || Scheduler.isServerWorkoutActive), self.tryClaimRescue() {
                             WatchLog.log("delivery workout/high-hr wake bpm=\(Int(latest?.bpm ?? 0)) srv=\(Scheduler.isServerWorkoutActive)")
-                            await Scheduler.runCycle(foreground: false, skipCommand: true)
+                            await withTimeout(16) {
+                                await Scheduler.runCycle(foreground: false, skipCommand: true)
+                            }
                         }
                         fallback.cancel()
                         _ = guard_.run(completion)

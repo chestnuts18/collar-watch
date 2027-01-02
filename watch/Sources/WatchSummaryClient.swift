@@ -64,7 +64,8 @@ final class WatchSummaryClient: ObservableObject {
         }
     }
 
-    func refresh(reloadWidget: Bool = false) async {
+    @discardableResult
+    func refresh(reloadWidget: Bool = false) async -> Bool {
         refreshing = true
         defer { refreshing = false }
 
@@ -81,7 +82,7 @@ final class WatchSummaryClient: ObservableObject {
         guard let (data, resp) = result,
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode(WatchSummaryPayload.self, from: data) else {
-            return
+            return false
         }
         summary = decoded
         UserDefaults.standard.set(data, forKey: Self.cacheKey)
@@ -89,6 +90,7 @@ final class WatchSummaryClient: ObservableObject {
         if reloadWidget {
             WidgetCenter.shared.reloadTimelines(ofKind: "CollarComplication")
         }
+        return true
     }
 
     private func setFeedback(kind: String, msg: String) {
@@ -147,8 +149,10 @@ final class WatchSummaryClient: ObservableObject {
             if !isClear && isMood {
                 Task { await HealthCollector.shared.saveStateOfMind(tag: effectiveTag) }
             }
-            await refresh(reloadWidget: true)
-            WidgetCenter.shared.reloadTimelines(ofKind: "CollarComplication")
+            let refreshed = await refresh(reloadWidget: true)
+            if !refreshed {
+                WidgetCenter.shared.reloadTimelines(ofKind: "CollarComplication")
+            }
         } else {
             WKInterfaceDevice.current().play(.failure)
             setFeedback(kind: kind, msg: "发送失败")
@@ -172,7 +176,7 @@ final class WatchSummaryClient: ObservableObject {
             setFeedback(kind: "reply", msg: "已发给徐聿 · \(hm)")
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
-                await self?.refresh(reloadWidget: false)
+                _ = await self?.refresh(reloadWidget: false)
             }
         } else {
             WKInterfaceDevice.current().play(.failure)

@@ -4,10 +4,14 @@ import Foundation
 // 随每次 POST 上行到服务端 data/watch_client_logs.log——挂起时段的日志由下一次
 // 成功 POST 带出，ssh 直查，不用瞎猜。
 enum WatchLog {
-    private static let key = "st.watchlog"
+    private static let itemsKey = "st.watchlog.items"
+    private static let nextSeqKey = "st.watchlog.nextSeq"
+    private static let ackedSeqKey = "st.watchlog.ackedSeq"
     private static let cap = 80
     private static let lock = NSLock()
-    private static var lines: [String] = UserDefaults.standard.stringArray(forKey: key) ?? []
+    private static var items: [String] = UserDefaults.standard.stringArray(forKey: itemsKey) ?? []
+    private static var nextSeq: Int = max(1, UserDefaults.standard.integer(forKey: nextSeqKey))
+    private static var ackedSeq: Int = UserDefaults.standard.integer(forKey: ackedSeqKey)
     private static let fmt: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
@@ -16,14 +20,48 @@ enum WatchLog {
 
     static func log(_ line: String) {
         lock.lock(); defer { lock.unlock() }
-        lines.append("[\(fmt.string(from: Date()))] \(line)")
-        if lines.count > cap { lines.removeFirst(lines.count - cap) }
-        UserDefaults.standard.set(lines, forKey: key)
+        let seq = max(1, nextSeq)
+        nextSeq = seq + 1
+        items.append("\(seq)|[\(fmt.string(from: Date()))] \(line)")
+        if items.count > cap { items.removeFirst(items.count - cap) }
+        let ud = UserDefaults.standard
+        ud.set(items, forKey: itemsKey)
+        ud.set(nextSeq, forKey: nextSeqKey)
+    }
+
+    private static func parse(_ item: String) -> (Int, String) {
+        guard let idx = item.firstIndex(of: "|"),
+              let seq = Int(item[..<idx]) else {
+            return (0, item)
+        }
+        return (seq, String(item[item.index(after: idx)...]))
     }
 
     static func dump() -> [String] {
         lock.lock(); defer { lock.unlock() }
-        return lines
+        return items.map { parse($0).1 }
+    }
+
+    static func dumpUnsent() -> (lines: [String], maxSeq: Int) {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String] = []
+        var maxSeq = ackedSeq
+        for item in items {
+            let (seq, text) = parse(item)
+            if seq > ackedSeq {
+                out.append(text)
+                if seq > maxSeq { maxSeq = seq }
+            }
+        }
+        return (out, maxSeq)
+    }
+
+    static func markSent(upTo seq: Int) {
+        lock.lock(); defer { lock.unlock() }
+        if seq > ackedSeq {
+            ackedSeq = seq
+            UserDefaults.standard.set(ackedSeq, forKey: ackedSeqKey)
+        }
     }
 }
 

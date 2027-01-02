@@ -11,9 +11,10 @@ enum SleepAggregator {
     static let window: TimeInterval = 30 * 3600     // 查询窗口(最长夜间觉 ~20h,30h 够,48h 太重)
     private static let lastEndKey = "st.sleep.lastEndAt"
     private static let lastAggKey = "st.sleep.lastAggAt"
+    private static let sentSigsKey = "st.sleep.sentSigs"
 
-    static func collect(store: HKHealthStore) async -> [Sample] {
-        guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return [] }
+    static func collect(store: HKHealthStore) async -> (samples: [Sample], pendingSigs: [String]) {
+        guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return ([], []) }
         let now = Date()
         let t0 = now
         let ud = UserDefaults.standard
@@ -45,17 +46,35 @@ enum SleepAggregator {
         }
         if rows.isEmpty, let lastAgg, now.timeIntervalSince(lastAgg) < 15 * 60 {
             WatchLog.log("sleep skip (no new, agg \(Int(now.timeIntervalSince(lastAgg)))s ago)")
-            return []
+            return ([], [])
         }
-        let (out, settledEnd) = aggregate(rows: rows, now: now)
+        let (pairs, settledEnd) = aggregate(rows: rows, now: now)
+        let sent = Set(ud.stringArray(forKey: Self.sentSigsKey) ?? [])
+        let fresh = pairs.filter { !sent.contains($0.sig) }
+        if !pairs.isEmpty && fresh.isEmpty {
+            WatchLog.log("sleep unchanged (skip \(pairs.count) dup)")
+        }
         // 锚点只前进到"最后已 settle 的觉"——睡着的觉是未 settle 的,锚点推进会把
         // 整觉前半段推出查询窗口,醒来后聚合出半截觉(2026-08-19 修)
         if let settledEnd { ud.set(settledEnd, forKey: lastEndKey) }
-        if !out.isEmpty { ud.set(now, forKey: lastAggKey) }
-        return out
+        if !fresh.isEmpty { ud.set(now, forKey: lastAggKey) }
+        return (fresh.map(\.sample), fresh.map(\.sig))
     }
 
-    static func aggregate(rows: [HKCategorySample], now: Date) -> ([Sample], settledEnd: Date?) {
+    static func commit(sigs: [String]) {
+        guard !sigs.isEmpty else { return }
+        let ud = UserDefaults.standard
+        var existing = ud.stringArray(forKey: sentSigsKey) ?? []
+        for s in sigs where !existing.contains(s) {
+            existing.append(s)
+        }
+        if existing.count > 8 {
+            existing.removeFirst(existing.count - 8)
+        }
+        ud.set(existing, forKey: sentSigsKey)
+    }
+
+    static func aggregate(rows: [HKCategorySample], now: Date) -> ([(sample: Sample, sig: String)], settledEnd: Date?) {
         // 手表只产 asleep*/awake 分段;inBed 是 iPhone 侧概念,丢掉
         let stages = rows.filter { $0.value != HKCategoryValueSleepAnalysis.inBed.rawValue }
         guard !stages.isEmpty else { return ([], nil) }
@@ -71,7 +90,7 @@ enum SleepAggregator {
         if !current.isEmpty { sessions.append(current) }
 
         let iso = ISO8601DateFormatter()
-        var out: [Sample] = []
+        var out: [(sample: Sample, sig: String)] = []
         var settledEnd: Date?
         for session in sessions {
             guard let first = session.first, let last = session.last else { continue }
@@ -110,7 +129,7 @@ enum SleepAggregator {
                                      "end": iso.string(from: s.endDate)])
                 }
             }
-            out.append(Sample(
+            let sample = Sample(
                 type: "sleep_analysis", value: nil, unit: "hr", at: last.endDate,
                 extra: [
                     "totalSleep": total, "core": core, "deep": deep, "rem": rem,
@@ -118,7 +137,9 @@ enum SleepAggregator {
                     "sleepStart": iso.string(from: first.startDate),
                     "sleepEnd": iso.string(from: last.endDate),
                     "segments": segments,
-                ]))
+                ])
+            let sig = "\(Int(last.endDate.timeIntervalSince1970)):\(String(format: "%.3f", total)):\(segments.count)"
+            out.append((sample, sig))
         }
         return (out, settledEnd)
     }
