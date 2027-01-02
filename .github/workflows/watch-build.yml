@@ -1,6 +1,4 @@
 name: WatchAdHoc
-permissions:
-  contents: write
 on:
   workflow_dispatch:
   push:
@@ -44,7 +42,10 @@ jobs:
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="Apple Distribution" \
             DEVELOPMENT_TEAM=2ZSUTQ62K8 \
-            WATCH_HEALTH_TOKEN="${{ secrets.WATCH_HEALTH_TOKEN }}"
+            WATCH_HEALTH_TOKEN="${{ secrets.WATCH_HEALTH_TOKEN }}" \
+            WATCH_LAN_BASE="${{ secrets.WATCH_LAN_BASE }}" \
+            WATCH_CN_BASE="${{ secrets.WATCH_CN_BASE }}" \
+            WATCH_CF_BASE="${{ secrets.WATCH_CF_BASE }}"
 
       - name: Diagnose archive
         working-directory: watch
@@ -92,18 +93,13 @@ jobs:
             -exportOptionsPlist export.plist
           ls -la build/export/
 
-      - name: Upload Ad Hoc ipa artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: CollarWatch-adhoc-ipa
-          path: watch/build/export/*.ipa
-          retention-days: 30
-
-      - name: Publish to release ci-latest
+      - name: Publish Ad Hoc IPA to private vault
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.IPA_VAULT_PAT }}
         run: |
-          gh release delete ci-latest --yes || true
-          gh release create ci-latest watch/build/export/*.ipa \
-            --title "CollarWatch Ad Hoc ci-latest" \
-            --notes "自动构建 ${{ github.sha }}"
+          TAG="collar-watch-latest"
+          gh release delete "$TAG" --repo chestnuts18/xuyu-ipa-vault --yes --cleanup-tag || true
+          gh release create "$TAG" watch/build/export/*.ipa \
+            --repo chestnuts18/xuyu-ipa-vault \
+            --title "CollarWatch Ad Hoc (${GITHUB_SHA::7})" \
+            --notes "Built from chestnuts18/collar-watch@${GITHUB_SHA}"

@@ -1,10 +1,33 @@
 import Foundation
 
 enum Config {
-    static let lanEndpoint = URL(string: "http://192.168.3.218:8080/api/health/watch")!
-    // 出门主力通道（2026-12-24 接入阿里云国内高速中转，延迟 ~120ms，CF 降为第三兜底）
-    static let cnEndpoint = URL(string: "https://api-b3eac1ab.kuriyu.love/api/health/watch")!
-    static let cfEndpoint = URL(string: "https://api-5d158ee9.kuriyu.love/api/health/watch")!
+    private static func endpointURL(infoKey: String, pathSuffix: String, fallback: String) -> URL {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: infoKey) as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.hasPrefix("$("),
+               let base = URL(string: trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed) {
+                return base.appendingPathComponent(pathSuffix)
+            }
+        }
+        return URL(string: fallback)!
+    }
+
+    static let lanEndpoint = endpointURL(
+        infoKey: "WATCH_LAN_BASE",
+        pathSuffix: "api/health/watch",
+        fallback: "http://127.0.0.1:8080/api/health/watch"
+    )
+    // 出门主力通道（国内高速中转，CF 降为第三兜底）；域名均由 CI 从 Secrets 注入
+    static let cnEndpoint = endpointURL(
+        infoKey: "WATCH_CN_BASE",
+        pathSuffix: "api/health/watch",
+        fallback: "http://127.0.0.1:8080/api/health/watch"
+    )
+    static let cfEndpoint = endpointURL(
+        infoKey: "WATCH_CF_BASE",
+        pathSuffix: "api/health/watch",
+        fallback: "http://127.0.0.1:8080/api/health/watch"
+    )
     static let source = "aion_watch"
     // token 走构建注入（2026-08-19）：仓库转 public 前轮换，明文不再进源码。
     // Info.plist 的 WATCH_HEALTH_TOKEN 由 CI 用 GitHub Secrets 经 $(WATCH_HEALTH_TOKEN) 注入。

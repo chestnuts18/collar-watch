@@ -42,11 +42,25 @@ struct CollarProvider: TimelineProvider {
     private static let lastEndpointIdxKey = "widget.lastEndpointIdx.v1"
     private static let lastLanProbeAtKey = "widget.lastLanProbeAt.v1"
     private static let lastFetchOkAtKey = "widget.lastFetchOkAt.v1"
-    private static let endpoints: [(url: String, timeout: TimeInterval)] = [
-        ("http://192.168.3.218:8080/api/health/watch/summary", 1.2),
-        ("https://api-b3eac1ab.kuriyu.love/api/health/watch/summary", 3.5),
-        ("https://api-5d158ee9.kuriyu.love/api/health/watch/summary", 4.0),
-    ]
+    private static func summaryURL(infoKey: String) -> String? {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: infoKey) as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("$(") else { return nil }
+        let clean = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        return clean + "/api/health/watch/summary"
+    }
+
+    private static let endpoints: [(url: String, timeout: TimeInterval)] = {
+        let specs: [(key: String, timeout: TimeInterval)] = [
+            ("WATCH_LAN_BASE", 1.2),
+            ("WATCH_CN_BASE", 3.5),
+            ("WATCH_CF_BASE", 4.0),
+        ]
+        let list = specs.compactMap { spec in
+            summaryURL(infoKey: spec.key).map { (url: $0, timeout: spec.timeout) }
+        }
+        return list.isEmpty ? [("http://127.0.0.1:8080/api/health/watch/summary", 1.2)] : list
+    }()
 
     func placeholder(in context: Context) -> CollarEntry {
         CollarEntry(
