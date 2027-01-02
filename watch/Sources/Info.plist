@@ -27,6 +27,7 @@
 	<key>WKBackgroundModes</key>
 	<array>
 		<string>workout-processing</string>
+		<string>mindfulness</string>
 	</array>
 	<!-- APNs 静默心跳(2026-08-21):后台模式加 remote-notification,静默推送可拉起 app -->
 	<key>UIBackgroundModes</key>

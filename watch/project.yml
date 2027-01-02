@@ -58,9 +58,11 @@ targets:
         DTPlatformName: watchos
         CFBundleSupportedPlatforms:
           - WatchOS
-        # 实时测量中佩戴者放下手腕屏幕熄灭,workout session 靠这个跑完
+        # 实时测量中佩戴者放下手腕屏幕熄灭,workout session 靠 workout-processing 跑完;
+        # 呼吸引导用 WKExtendedRuntimeSession 靠 mindfulness 保活与震动
         WKBackgroundModes:
           - workout-processing
+          - mindfulness
         # APNs 静默心跳(2026-08-21):静默推送可后台拉起 app 跑一轮上传
         UIBackgroundModes:
           - remote-notification
